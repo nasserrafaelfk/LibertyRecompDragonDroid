@@ -10,7 +10,8 @@
 // once per frame period it reports the largest CPU time any of them used.
 //
 // Thermal headroom (0 = cool, 1 = the device starts throttling) is read every
-// two seconds and logged. With android_thermal_guard the draw distance is
+// two seconds while android_thermal_guard is on (it is not polled otherwise:
+// see PowerLoop). With android_thermal_guard the draw distance is
 // lowered before the device throttles and restored once it has cooled down,
 // trading distant detail for steady clocks instead of a throttled frame rate.
 // Devices without a thermal HAL report no headroom (the Retroid Pocket 5, for
@@ -196,7 +197,22 @@ void PowerLoop() {
           session = api.create_session(manager, ids.data(), ids.size(), target_ns);
         }
       }
-      headroom = thermal ? api.thermal_headroom(thermal, 10) : __builtin_nanf("");  // 10 s ahead
+      // Only the guard uses the headroom. Each query keeps Android's thermal
+      // sampler running in system_server, and on a thermal HAL that reads no
+      // temperatures (the AYN Odin 2 after some play) those samplers piled up
+      // until system_server, logd and the HAL used more than a core. Query it
+      // only for the guard, and stop for good after an empty answer: the
+      // guard then follows the GPU temperature.
+      headroom = __builtin_nanf("");
+      if (thermal && REXCVAR_GET(android_thermal_guard)) {
+        headroom = api.thermal_headroom(thermal, 10);  // 10 s ahead
+        if (headroom != headroom) {
+          thermal = nullptr;
+          __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp",
+                              "power: thermal headroom unavailable, the guard follows the GPU "
+                              "temperature");
+        }
+      }
       gpu_temperature = GpuTemperature();
       bool hot = false, cool = false;
       if (headroom == headroom) {
