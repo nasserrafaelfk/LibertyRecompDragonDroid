@@ -6403,26 +6403,46 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
         if (!dump_trigger.empty() && std::filesystem::exists(dump_trigger, dump_error) &&
             std::filesystem::remove(dump_trigger, dump_error)) {
           uint32_t index = 0;
+          uint32_t command_index = 0;
           for (const NativeCommand& pending : current_frame_) {
+            const uint32_t position = command_index++;
+            const auto& c = pending.snapshot_render_targets[0];
+            const auto& d = pending.snapshot_depth_stencil;
+            if (pending.type == CommandType::kClear) {
+              ClearCommand clear{};
+              std::memcpy(&clear, pending.bytes.data(), sizeof(clear));
+              REXLOG_WARN(
+                  "gta4-draw-dump: clear cmd={} flags={:08X} rect={},{},{},{} depth={:016X} "
+                  "stencil={} rt={:08X} {}x{} ds={:08X} {}x{}",
+                  position, clear.flags, clear.left, clear.top, clear.right, clear.bottom,
+                  clear.depth_bits, clear.stencil, c.handle, c.width, c.height, d.handle,
+                  d.width, d.height);
+              continue;
+            }
             if (pending.type != CommandType::kDrawPrimitive &&
                 pending.type != CommandType::kDrawPrimitiveUp &&
                 pending.type != CommandType::kDrawIndexedPrimitive) {
+              REXLOG_WARN("gta4-draw-dump: other cmd={} type={} rt={:08X} ds={:08X}", position,
+                          uint32_t(pending.type), c.handle, d.handle);
               continue;
             }
-            const auto& c = pending.snapshot_render_targets[0];
             const auto* p = pending.pipeline_state.get();
             const auto* vs = p ? p->vertex_shader_resource : nullptr;
             const auto* ps = p ? p->pixel_shader_resource : nullptr;
             const auto& f = pending.fixed_function_state;
             const auto& t0 = pending.textures[0];
             REXLOG_WARN(
-                "gta4-draw-dump: i={} type={} phase={} rt={:08X} {}x{} vs={:016X} ps={:016X} "
-                "mask={:X} blend={}:{}:{} stencil={} scissor={},{},{},{} tex0={:08X} used={:X}",
-                index++, uint32_t(pending.type), uint32_t(pending.render_phase), c.handle,
-                c.width, c.height, vs ? vs->hash : 0, ps ? ps->hash : 0, f.color_write_mask,
-                f.blend_enable, f.source_blend, f.destination_blend, f.stencil_enable,
-                f.scissor[0], f.scissor[1], f.scissor[2], f.scissor[3], t0 ? t0->handle : 0,
-                pending.used_texture_mask);
+                "gta4-draw-dump: i={} cmd={} type={} phase={} rt={:08X} {}x{} vs={:016X} "
+                "ps={:016X} mask={:X} blend={}:{}:{} stencil={} scissor={},{},{},{} tex0={:08X} "
+                "used={:X} z={}:{}:{} st={}:{}:{}:{} ds={:08X} {}x{}",
+                index++, position, uint32_t(pending.type), uint32_t(pending.render_phase),
+                c.handle, c.width, c.height, vs ? vs->hash : 0, ps ? ps->hash : 0,
+                f.color_write_mask, f.blend_enable, f.source_blend, f.destination_blend,
+                f.stencil_enable, f.scissor[0], f.scissor[1], f.scissor[2], f.scissor[3],
+                t0 ? t0->handle : 0, pending.used_texture_mask, f.depth_enable,
+                f.depth_write_enable, f.depth_function, f.stencil_function,
+                f.stencil_reference, f.stencil_mask, f.stencil_write_mask, d.handle, d.width,
+                d.height);
           }
         }
       }
