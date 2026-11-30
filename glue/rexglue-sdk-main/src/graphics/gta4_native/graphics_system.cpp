@@ -352,7 +352,11 @@ REXCVAR_DEFINE_BOOL(gta4_native_lazy_resolves, false, "GTA IV/Graphics/Native Re
 REXCVAR_DEFINE_BOOL(gta4_native_keep_draw_state, true, "GTA IV/Graphics/Native Renderer",
                     "Keep the cached pipeline, descriptor and dynamic state across clears and "
                     "phase markers, which bind nothing");
-REXCVAR_DEFINE_BOOL(gta4_native_skip_repeated_clears, true, "GTA IV/Graphics/Native Renderer",
+// Off by default: on the AYN Odin 2 (Adreno 740) a skipped clear left stale
+// depth under the pause menu after some play, hiding menu text and the footer
+// behind a black shape; with it off the menu stayed clean (2026-11-30). The
+// writer-serial check misses some write to the depth target.
+REXCVAR_DEFINE_BOOL(gta4_native_skip_repeated_clears, false, "GTA IV/Graphics/Native Renderer",
                     "Skip a clear when its attachments already hold that clear (same value, same "
                     "or larger rectangle) and nothing wrote them since");
 REXCVAR_DEFINE_BOOL(gta4_native_skip_invisible_draws, true, "GTA IV/Graphics/Native Renderer",
@@ -387,6 +391,12 @@ REXCVAR_DEFINE_UINT32(gta4_native_loop_watchdog_budget, 16384, "GTA IV/Graphics/
 // with it skipped, five dives and bridge play stayed clean.
 REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "2673E2AF", "GTA IV/Graphics/Native Renderer",
                       "Comma-separated pixel shader hash prefixes whose draws are not recorded");
+REXCVAR_DEFINE_BOOL(gta4_native_debug_draw_drops, false, "GTA IV/Diagnostics",
+                    "Log pixel shaders whose draws vanish for one frame, and frames with draws "
+                    "that were not recorded (Android)");
+REXCVAR_DEFINE_STRING(gta4_native_debug_draw_dump, "", "GTA IV/Diagnostics",
+                      "Trigger file; when it exists, the next draw census logs every draw "
+                      "of that frame and deletes it (Android)");
 REXCVAR_DEFINE_UINT32(gta4_native_debug_skip_gpu_range, 0, "GTA IV/Diagnostics",
                       "TEMP: skip draws of one GPU range (performance::GpuRange + 1; 0 = none)");
 REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_real, true, "GTA IV/Graphics/Native Renderer",
@@ -6320,6 +6330,46 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
   auto log_frame_batch = [this](std::string_view boundary, const NativeCommand& boundary_command,
                                 uint32_t submitted_frame, size_t queued_after_boundary) {
 #if REX_PLATFORM_ANDROID
+    if (REXCVAR_GET(gta4_native_debug_draw_drops)) {
+      // Diagnostic (gta4_native_debug_draw_drops): count the title's draws per pixel
+      // shader for each frame (batches add up until the present), and report a
+      // shader whose draws vanish for exactly one frame while the frames on
+      // either side agree. Such a frame was missing those draws already in
+      // what the title submitted, before recording.
+      using Counts = std::unordered_map<uint64_t, uint32_t>;
+      static Counts building, older, middle;
+      static uint32_t older_frame = 0, middle_frame = 0;
+      for (const NativeCommand& pending : current_frame_) {
+        if (pending.type != CommandType::kDrawPrimitive &&
+            pending.type != CommandType::kDrawPrimitiveUp &&
+            pending.type != CommandType::kDrawIndexedPrimitive) {
+          continue;
+        }
+        const auto* p = pending.pipeline_state.get();
+        const auto* ps = p ? p->pixel_shader_resource : nullptr;
+        ++building[ps ? ps->hash : 0];
+      }
+      if (boundary == "present") {
+        for (const auto& [hash, before] : older) {
+          if (before < 4) continue;
+          const auto after_it = building.find(hash);
+          const uint32_t after = after_it == building.end() ? 0 : after_it->second;
+          if (after * 4 < before * 3 || before * 4 < after * 3) continue;
+          const auto mid_it = middle.find(hash);
+          const uint32_t mid = mid_it == middle.end() ? 0 : mid_it->second;
+          if (mid * 4 <= std::min(before, after)) {
+            REXLOG_WARN("draw-drop: frame={} ps={:016X} draws {} -> {} -> {} (frames {}/{}/{})",
+                        middle_frame, hash, before, mid, after, older_frame, middle_frame,
+                        submitted_frame);
+          }
+        }
+        older = std::move(middle);
+        older_frame = middle_frame;
+        middle = std::move(building);
+        middle_frame = submitted_frame;
+        building.clear();
+      }
+    }
     {
       // TEMP: per-frame draw census by render target size (perf investigation).
       static uint64_t last_report = 0;
@@ -6347,6 +6397,34 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
         }
         REXLOG_WARN("gta4-draw-census: commands={} draws={}{}", current_frame_.size(), total,
                     summary);
+        // Diagnostic (gta4_native_debug_draw_dump): full draw list of this frame.
+        const std::string dump_trigger = REXCVAR_GET(gta4_native_debug_draw_dump);
+        std::error_code dump_error;
+        if (!dump_trigger.empty() && std::filesystem::exists(dump_trigger, dump_error) &&
+            std::filesystem::remove(dump_trigger, dump_error)) {
+          uint32_t index = 0;
+          for (const NativeCommand& pending : current_frame_) {
+            if (pending.type != CommandType::kDrawPrimitive &&
+                pending.type != CommandType::kDrawPrimitiveUp &&
+                pending.type != CommandType::kDrawIndexedPrimitive) {
+              continue;
+            }
+            const auto& c = pending.snapshot_render_targets[0];
+            const auto* p = pending.pipeline_state.get();
+            const auto* vs = p ? p->vertex_shader_resource : nullptr;
+            const auto* ps = p ? p->pixel_shader_resource : nullptr;
+            const auto& f = pending.fixed_function_state;
+            const auto& t0 = pending.textures[0];
+            REXLOG_WARN(
+                "gta4-draw-dump: i={} type={} phase={} rt={:08X} {}x{} vs={:016X} ps={:016X} "
+                "mask={:X} blend={}:{}:{} stencil={} scissor={},{},{},{} tex0={:08X} used={:X}",
+                index++, uint32_t(pending.type), uint32_t(pending.render_phase), c.handle,
+                c.width, c.height, vs ? vs->hash : 0, ps ? ps->hash : 0, f.color_write_mask,
+                f.blend_enable, f.source_blend, f.destination_blend, f.stencil_enable,
+                f.scissor[0], f.scissor[1], f.scissor[2], f.scissor[3], t0 ? t0->handle : 0,
+                pending.used_texture_mask);
+          }
+        }
       }
     }
 #endif
@@ -29634,6 +29712,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   uint32_t offscreen_target_commands = 0;
   uint32_t successful_draws = 0;
   uint32_t failed_draws = 0;
+  uint32_t unrecorded_draws = 0;  // reported with gta4_native_debug_draw_drops
   uint32_t successful_resolves = 0;
   uint32_t failed_resolves = 0;
   uint32_t successful_clears = 0;
@@ -36005,6 +36084,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         ++failed_draws;
       }
+      ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawPrimitive) {
       command_recorded =
           RecordPrimitive(command_buffer, command, target.width, target.height, target, resources);
@@ -36012,6 +36092,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawPrimitiveUp) {
       // Identical consecutive UP draws (GTA IV's water surface is hundreds of
       // tiny patches) become one indexed draw over their concatenated vertices.
@@ -36072,6 +36153,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawIndexedPrimitive) {
       // Consecutive triangle-list draws of one mesh with identical state whose
       // index ranges continue each other are the same work as one draw over
@@ -36161,6 +36243,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
       if (command_recorded) {
         transition::NoteFirstIndexedDraw(diagnostic_guest_pc, diagnostic_guest_lr, submitted_frame,
                                          diagnostic_draw_id_);
@@ -36994,6 +37077,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const uint64_t semantic_hash = semantic_hash_state ? XXH3_64bits_digest(semantic_hash_state) : 0;
   if (semantic_hash_state) {
     XXH3_freeState(semantic_hash_state);
+  }
+  if (unrecorded_draws && REXCVAR_GET(gta4_native_debug_draw_drops)) {
+    REXLOG_WARN("draw-drop: frame={} {} of the title's draws were not recorded", submitted_frame,
+                unrecorded_draws);
   }
   if (trace_stages) {
     REXLOG_WARN(
