@@ -168,6 +168,7 @@ class ConPackage:
                     "start": u24le(raw, 0x2F),
                     "parent": struct.unpack_from(">H", raw, 0x32)[0],
                     "size": struct.unpack_from(">I", raw, 0x34)[0],
+                    "updated": struct.unpack_from(">I", raw, 0x38)[0],
                     "raw": raw,
                 })
             _, info = self.block_hash(idx)
@@ -302,14 +303,35 @@ def slot_paths(saves_dir, xuid, slot):
             os.path.join(title, "Headers", f"{SAVED_GAME:08X}", slot + ".header"))
 
 
-def content_header(slot, display_name, xuid):
+def menu_name(display_name, updated):
+    """The name the game's Load Game menu shows.
+
+    GTA IV skips a save whose header has no display name, and packages copied
+    off a 360 often have an empty one, so make one in the game's own
+    "name - MM/dd/yy HH:mm:ss" form from the time the 360 wrote the save.
+    """
+    if display_name.strip():
+        return display_name
+    when = datetime.datetime.now()
+    date, time = updated >> 16, updated & 0xFFFF
+    try:
+        if updated:
+            when = datetime.datetime(1980 + (date >> 9), (date >> 5) & 15, date & 31,
+                                     time >> 11, (time >> 5) & 63, (time & 31) * 2)
+    except ValueError:
+        pass
+    return "Xbox 360 save - " + when.strftime("%m/%d/%y %H:%M:%S")
+
+
+def content_header(slot, display_name):
     h = bytearray(HEADER_SIZE)
     struct.pack_into(">II", h, 0, DEVICE_HDD, SAVED_GAME)
     name16 = display_name[:127].encode("utf-16-be")
     h[8:8 + len(name16)] = name16
     h[0x108:0x108 + len(slot)] = slot.encode("latin-1")
     # XCONTENT_DATA is 0x134 bytes; the 8-byte aligned xuid follows at 0x138.
-    struct.pack_into(">Q", h, 0x138, xuid)
+    # The game writes 0 there (the folder already names the player); so do we.
+    struct.pack_into(">Q", h, 0x138, 0)
     struct.pack_into(">I", h, 0x140, GTA4_TITLE_ID)
     return bytes(h)
 
@@ -368,7 +390,7 @@ def cmd_import(args):
     os.replace(staging, folder)
     os.makedirs(os.path.dirname(header), exist_ok=True)
     with open(header, "wb") as f:
-        f.write(content_header(slot, pkg.display_name, xuid))
+        f.write(content_header(slot, menu_name(pkg.display_name, files[0]["updated"])))
 
     templates = os.path.join(args.saves_dir, TEMPLATE_DIR)
     os.makedirs(templates, exist_ok=True)

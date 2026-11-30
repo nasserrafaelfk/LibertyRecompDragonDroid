@@ -78,6 +78,10 @@ last file the game opened (lines with `[PortableSave]`).
 
 ## Notes
 
+- The Load Game menu skips any save whose `.header` has no display name. Packages copied off a
+  360 often have an empty one. In that case the import names the save
+  `Xbox 360 save - <date it was made on the 360>`, in the same `name - MM/dd/yy HH:mm:ss` form the
+  game uses. Once you save over it in the game, it gets the game's own name (the mission name).
 - Only the story saves (`SGTA4xx`) are converted. The 360 profile's own data (achievements,
   settings in the profile's GPD) is not.
 - Only GTA IV saves (title `545407F2`) are accepted. Episode saves (The Lost and Damned, The

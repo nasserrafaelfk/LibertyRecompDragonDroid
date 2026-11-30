@@ -2285,6 +2285,17 @@ extern "C" void sub_8224FFC8(PPCContext& ctx, uint8_t* base) {
     ctx.r3.u64 = 0;
     return;
   }
+  // LB/RB run the retail tab bar handler with its navigation answered here.
+  switch (gta4::frontend_menu::ForcedTabQuery(ctx.lr, ctx.r3.u32)) {
+    case gta4::frontend_menu::policy::ForcedQuery::kPressed:
+      ctx.r3.u64 = 1;
+      return;
+    case gta4::frontend_menu::policy::ForcedQuery::kReleased:
+      ctx.r3.u64 = 0;
+      return;
+    case gta4::frontend_menu::policy::ForcedQuery::kNotForced:
+      break;
+  }
   const uint32_t event = ctx.r3.u32;
   const uint32_t caller = ctx.lr;
   const bool one_shot_before =

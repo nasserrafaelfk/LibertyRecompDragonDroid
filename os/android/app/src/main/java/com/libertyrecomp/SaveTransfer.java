@@ -14,6 +14,7 @@ import java.security.NoSuchAlgorithmException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Calendar;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -133,6 +134,8 @@ final class SaveTransfer {
         int blocks;
         int start;
         int size;
+        /** Last write, as an STFS (FAT) date and time; 0 when unset. */
+        int updated;
         byte[] raw;
     }
 
@@ -225,6 +228,7 @@ final class SaveTransfer {
                     e.blocks = u24le(block, o + 0x2C);
                     e.start = u24le(block, o + 0x2F);
                     e.size = be32(block, o + 0x34);
+                    e.updated = be32(block, o + 0x38);
                     out.add(e);
                 }
                 idx = be32(data, hashEntry(idx) + 0x14) & 0xFFFFFF;
@@ -397,7 +401,27 @@ final class SaveTransfer {
         return true;
     }
 
-    private static byte[] contentHeader(String slot, String displayName, long xuid) {
+    /**
+     * The name the game's Load Game menu shows. GTA IV skips a save whose
+     * header has no display name, and packages copied off a 360 often have an
+     * empty one, so make one in the game's own "name - MM/dd/yy HH:mm:ss" form
+     * from the time the 360 wrote the save.
+     */
+    static String menuName(String displayName, int updated) {
+        if (!displayName.trim().isEmpty()) return displayName;
+        Calendar when = Calendar.getInstance();
+        int date = updated >>> 16, time = updated & 0xFFFF;
+        int month = (date >> 5) & 15, day = date & 31;
+        if (updated != 0 && month >= 1 && month <= 12 && day >= 1) {
+            when.clear();
+            when.set(1980 + (date >> 9), month - 1, day,
+                    time >> 11, (time >> 5) & 63, (time & 31) * 2);
+        }
+        return "Xbox 360 save - "
+                + new SimpleDateFormat("MM/dd/yy HH:mm:ss", Locale.ROOT).format(when.getTime());
+    }
+
+    private static byte[] contentHeader(String slot, String displayName) {
         ByteBuffer h = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
         h.putInt(0, DEVICE_HDD);
         h.putInt(4, SAVED_GAME);
@@ -406,8 +430,10 @@ final class SaveTransfer {
         h.put(name, 0, Math.min(name.length, 254));
         h.position(0x108);
         h.put(slot.getBytes(StandardCharsets.ISO_8859_1));
-        // XCONTENT_DATA is 0x134 bytes; the 8-byte aligned xuid follows at 0x138.
-        h.putLong(0x138, xuid);
+        // XCONTENT_DATA is 0x134 bytes; the 8-byte aligned xuid follows at
+        // 0x138. The game writes 0 there (the folder already names the
+        // player), so do the same.
+        h.putLong(0x138, 0);
         h.putInt(0x140, GTA4_TITLE_ID);
         return h.array();
     }
@@ -465,7 +491,7 @@ final class SaveTransfer {
         if (!headerParent.isDirectory() && !headerParent.mkdirs()) {
             throw new IOException("cannot create " + headerParent);
         }
-        writeFile(header, contentHeader(slot, pkg.displayName, xuid));
+        writeFile(header, contentHeader(slot, menuName(pkg.displayName, file.updated)));
 
         File templates = new File(saves, TEMPLATE_DIR);
         if (!templates.isDirectory() && !templates.mkdirs()) throw new IOException("cannot create " + templates);
