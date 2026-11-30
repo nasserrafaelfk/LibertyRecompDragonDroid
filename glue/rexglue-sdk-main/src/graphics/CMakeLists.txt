@@ -356,16 +356,25 @@ if(REXGLUE_USE_VULKAN)
     endif()
     # Same switch as libmain (gta4-recomp/CMakeLists.txt): "generate" records
     # files/pgo/rexgpu-*.profraw, a .profdata path optimizes with it.
-    if(ANDROID AND LIBERTY_ANDROID_PGO)
+    # LIBERTY_ANDROID_RENDERER_PGO overrides it for the renderer alone: its hot
+    # paths (recording, assembly, uploads) are the same in any scene, so a
+    # profile that is too narrow for the game code can still serve it.
+    set(LIBERTY_ANDROID_RENDERER_PGO "" CACHE STRING
+        "Android renderer PGO: generate | <file.profdata> (empty: LIBERTY_ANDROID_PGO)")
+    set(_renderer_pgo "${LIBERTY_ANDROID_PGO}")
+    if(LIBERTY_ANDROID_RENDERER_PGO)
+        set(_renderer_pgo "${LIBERTY_ANDROID_RENDERER_PGO}")
+    endif()
+    if(ANDROID AND _renderer_pgo)
         target_sources(rexgpu-gta4-native PRIVATE gta4_native/android_pgo_dump.cpp)
-        if(LIBERTY_ANDROID_PGO STREQUAL "generate")
+        if(_renderer_pgo STREQUAL "generate")
             target_compile_options(rexgpu-gta4-native PRIVATE -fprofile-generate)
             target_link_options(rexgpu-gta4-native PRIVATE -fprofile-generate)
             target_compile_definitions(rexgpu-gta4-native PRIVATE LIBERTY_PGO_GENERATE=1)
         else()
-            target_compile_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}"
+            target_compile_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${_renderer_pgo}"
                 -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
-            target_link_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${LIBERTY_ANDROID_PGO}")
+            target_link_options(rexgpu-gta4-native PRIVATE "-fprofile-use=${_renderer_pgo}")
         endif()
     endif()
     include("${LIBERTY_RECOMP_WORKSPACE_ROOT}/tools/vulkan/VulkanShaderArchive.cmake")

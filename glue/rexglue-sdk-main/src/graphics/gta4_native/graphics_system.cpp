@@ -20081,11 +20081,17 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (NativeBindingFailed(realization)) {
         command.failed_texture_mask |= stage_bit;
+        // A draw that fails every frame logged hundreds of lines per second,
+        // and logd's work came out of the frame budget: keep the first ones
+        // and then one line per thousand failures.
+        static std::atomic<uint64_t> binding_failures{0};
+        const uint64_t failure_count = binding_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (failure_count <= 20 || failure_count % 1000 == 0)
         REXLOG_ERROR(
-            "gta4-native-cause: point=required-binding-failed frame={} cmd={} stage={} "
+            "gta4-native-cause: point=required-binding-failed count={} frame={} cmd={} stage={} "
             "status={} handle={:08X} generation={} requested-mask={:08X} "
             "image-mask={:08X} sampler-mask={:08X}",
-            submitted_frame, command_index, stage, NativeBindingRealizationName(realization),
+            failure_count, submitted_frame, command_index, stage, NativeBindingRealizationName(realization),
             command.pipeline_state ? command.pipeline_state->textures[stage] : 0,
             command.textures[stage] ? command.textures[stage]->generation : 0,
             command.used_texture_mask, command.realized_image_mask, command.realized_sampler_mask);
