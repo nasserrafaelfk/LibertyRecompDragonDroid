@@ -70,6 +70,8 @@ public class LauncherActivity extends Activity {
 
     private static final String TAG = "LibertyLauncher";
     private static final int REQUEST_DRIVER_ZIP = 1;
+    private static final int REQUEST_SAVE_IMPORT = 2;
+    private static final int REQUEST_SAVE_EXPORT = 3;
     private static final String GAME_PROCESS_SUFFIX = ":game";
     /** Largest driver package accepted, unpacked. */
     private static final long MAX_DRIVER_BYTES = 256L * 1024 * 1024;
@@ -326,6 +328,7 @@ public class LauncherActivity extends Activity {
         LinearLayout column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         column.addView(buildInstallCard());
+        column.addView(buildSavesCard(), matchWrap(dp(14)));
         column.addView(right, matchWrap(dp(14)));
         ScrollView rightScroll = new ScrollView(this);
         mRightScroll = rightScroll;
@@ -896,6 +899,18 @@ public class LauncherActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_SAVE_IMPORT) {
+            if (resultCode == RESULT_OK && data != null) onSavesPicked(data);
+            return;
+        }
+        if (requestCode == REQUEST_SAVE_EXPORT) {
+            String slot = mExportSlot;
+            mExportSlot = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && slot != null) {
+                exportSave(slot, data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_DRIVER_ZIP || resultCode != RESULT_OK || data == null
                 || data.getData() == null) {
             return;
@@ -1022,6 +1037,220 @@ public class LauncherActivity extends Activity {
         } catch (Exception e) {
             return null;
         }
+    }
+
+    // ------------------------------------------------------------ 360 saves
+
+    private TextView mSavesNote;
+    private String mExportSlot;
+
+    private File savesDir() {
+        return new File(mDataRoot, "LibertyRecomp/saves");
+    }
+
+    /** Import and export of Xbox 360 save packages (see SaveTransfer). */
+    private View buildSavesCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(12), dp(16), dp(12));
+        card.setBackground(rounded(color(R.color.picker_card), dp(10)));
+
+        TextView title = text("Xbox 360 saves", 18, R.color.picker_text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+        card.addView(text("Import: pick the save package(s) copied from the console, e.g. "
+                + "Content/E000.../545407F2/00000001/SGTA400. A save already in that slot is "
+                + "moved to saves/backup/ first.", 12, R.color.picker_muted), matchWrap(dp(2)));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button importSave = button("Import from 360...", false);
+        importSave.setOnClickListener(v -> pickSaves());
+        actions.addView(importSave, new LinearLayout.LayoutParams(0, dp(48), 1f));
+        Button exportSave = button("Export to 360...", false);
+        exportSave.setOnClickListener(v -> chooseExportSlot());
+        LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        exportParams.leftMargin = dp(10);
+        actions.addView(exportSave, exportParams);
+        card.addView(actions, matchWrap(dp(10)));
+
+        mSavesNote = text("Export writes a package for the same 360 profile. Before the console "
+                + "accepts it, open it on a PC in Horizon or Velocity and use Rehash & Resign.",
+                12, R.color.picker_muted);
+        card.addView(mSavesNote, matchWrap(dp(8)));
+        return card;
+    }
+
+    /** Runs {@code action} once the game process is gone, asking first if it runs. */
+    private void whenGameClosed(String what, Runnable action) {
+        if (Installer.running()) {
+            toast("The game is being installed.");
+            return;
+        }
+        new Thread(() -> {
+            boolean running = gameProcessRunning();
+            mMain.post(() -> {
+                if (!running) {
+                    action.run();
+                    return;
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("The game is still running")
+                        .setMessage("It has to be closed before " + what
+                                + ". Progress since the last save is lost.")
+                        .setPositiveButton("Close the game", (d, w) -> new Thread(() -> {
+                            stopGameProcess();
+                            mMain.post(action);
+                        }, "StopGame").start())
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+        }, "GameCheck").start();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void pickSaves() {
+        if (mBusy) return;
+        whenGameClosed("importing saves", () -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                startActivityForResult(intent, REQUEST_SAVE_IMPORT);
+            } catch (Exception e) {
+                toast("No file picker is available on this device.");
+            }
+        });
+    }
+
+    private void onSavesPicked(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); ++i) {
+                Uri uri = data.getClipData().getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        if (uris.isEmpty()) return;
+        setBusy(true, "Importing saves...");
+        new Thread(() -> {
+            // The game reads and writes these folders; never touch them under it.
+            stopGameProcess();
+            StringBuilder report = new StringBuilder();
+            int imported = 0;
+            for (Uri uri : uris) {
+                String name = displayName(uri);
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new IOException("the file could not be opened");
+                    byte[] bytes = SaveTransfer.readStream(in, SaveTransfer.MAX_PACKAGE_BYTES);
+                    SaveTransfer.ImportResult result = SaveTransfer.importPackage(bytes, savesDir());
+                    ++imported;
+                    report.append(name).append(": imported as slot ").append(result.slot);
+                    if (result.backup != null) {
+                        report.append(" (the previous save is in saves/backup/")
+                                .append(result.backup.getName()).append(")");
+                    }
+                    report.append('\n');
+                    Log.i(TAG, "imported 360 save " + result.slot + " (" + result.bytes + " bytes)");
+                } catch (IOException | RuntimeException e) {
+                    Log.e(TAG, "save import failed: " + name, e);
+                    report.append(name).append(": not imported - ").append(e.getMessage()).append('\n');
+                }
+            }
+            final int count = imported;
+            mMain.post(() -> {
+                setBusy(false, null);
+                new AlertDialog.Builder(this)
+                        .setTitle(count > 0 ? "Saves imported" : "Nothing imported")
+                        .setMessage(report.toString().trim()
+                                + (count > 0 ? "\n\nLoad it from the game's Load Game menu." : ""))
+                        .setPositiveButton("OK", null)
+                        .show();
+            });
+        }, "SaveImport").start();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void chooseExportSlot() {
+        if (mBusy) return;
+        whenGameClosed("exporting saves", () -> new Thread(() -> {
+            List<File> slots;
+            String error = null;
+            try {
+                slots = SaveTransfer.listSlots(savesDir());
+                if (slots.isEmpty()) error = "There are no saves yet.";
+                else if (!SaveTransfer.hasTemplate(savesDir())) {
+                    error = "Import any GTA IV save from your Xbox 360 profile first. Export "
+                            + "needs it to know the profile.";
+                }
+            } catch (IOException e) {
+                slots = new ArrayList<>();
+                error = e.getMessage();
+            }
+            final List<File> found = slots;
+            final String message = error;
+            mMain.post(() -> {
+                if (message != null) {
+                    toast(message);
+                    return;
+                }
+                java.text.DateFormat format = java.text.DateFormat.getDateTimeInstance(
+                        java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
+                String[] labels = new String[found.size()];
+                for (int i = 0; i < labels.length; ++i) {
+                    labels[i] = found.get(i).getName() + "  ·  saved "
+                            + format.format(new java.util.Date(found.get(i).lastModified()));
+                }
+                new AlertDialog.Builder(this)
+                        .setTitle("Export which save?")
+                        .setItems(labels, (d, which) -> {
+                            mExportSlot = found.get(which).getName();
+                            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                            intent.addCategory(Intent.CATEGORY_OPENABLE);
+                            intent.setType("application/octet-stream");
+                            intent.putExtra(Intent.EXTRA_TITLE, mExportSlot);
+                            try {
+                                startActivityForResult(intent, REQUEST_SAVE_EXPORT);
+                            } catch (Exception e) {
+                                mExportSlot = null;
+                                toast("No file picker is available on this device.");
+                            }
+                        })
+                        .setNegativeButton("Cancel", null)
+                        .show();
+            });
+        }, "SaveList").start());
+    }
+
+    private void exportSave(String slot, Uri target) {
+        setBusy(true, "Exporting save...");
+        new Thread(() -> {
+            String message;
+            try {
+                byte[] bytes = SaveTransfer.exportSlot(savesDir(), slot);
+                try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
+                    if (out == null) throw new IOException("the file could not be created");
+                    SaveTransfer.write(out, bytes);
+                }
+                message = "Exported " + slot + ". On a PC, open it in Horizon or Velocity, use "
+                        + "Rehash & Resign, then copy it to Content/<profile>/545407F2/00000001/"
+                        + slot + " on the console's storage.";
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "save export failed", e);
+                message = "Export failed: " + e.getMessage();
+            }
+            final String finalMessage = message;
+            mMain.post(() -> {
+                setBusy(false, null);
+                new AlertDialog.Builder(this)
+                        .setMessage(finalMessage)
+                        .setPositiveButton("OK", null)
+                        .show();
+            });
+        }, "SaveExport").start();
     }
 
     // ------------------------------------------------------------------- play
