@@ -15,6 +15,15 @@ game's own code), so the conversion only repacks it.
   info    <package>                       show what a CON package holds
   import  <package> <saves_dir>           install a 360 save slot into the recomp
   export  <saves_dir> <slot> <out>        build a CON package from a recomp slot
+  achievements <profile> <saves_dir> <out>
+                                          copy the recomp's unlocked achievements
+                                          into a 360 profile package
+
+The profile package is Content/<profile>/FFFE07D1/00010000/<profile>. Each
+achievement unlocked in the recomp (saves/achievements/545407F2.toml) that the
+profile lacks is marked unlocked the way the console records an offline unlock,
+with the recomp's unlock time, and the GTA IV and profile gamerscore totals are
+updated. Like export, the result is rehashed but must be Rehash & Resigned.
 
 Export reuses a 360 package of the same profile as a template (kept automatically
 by import in saves/xbox360/), so the profile ID, console ID and thumbnail stay
@@ -193,6 +202,53 @@ class ConPackage:
             seen += 1
             idx = info & 0xFFFFFF
         return bytes(out)
+
+    # -- in-place rewrite (same size), rehashed; mirrors Package.rewrite
+    def _top_level(self):
+        return 2 if self.total_blocks > BPH1 else 1 if self.total_blocks > BPH0 else 0
+
+    def _active_table(self, idx, level, data):
+        L = self.layout
+        second = 1 if (self.root_active and not self.read_only) else 0
+        for lv in range(self._top_level(), level, -1):
+            record = ((idx // BPH1) if lv == 2 else (idx // BPH0)) % BPH0
+            o = L.offset(L.hash_block(idx, lv) + second) + record * 0x18
+            info = struct.unpack_from(">I", data, o + 0x14)[0]
+            second = 1 if (not self.read_only and info & 0x40000000) else 0
+        return L.hash_block(idx, level) + second
+
+    def rewrite(self, entry, payload):
+        """A copy of the package with entry's contents replaced (same size), rehashed."""
+        if len(payload) != entry["size"]:
+            raise StfsError("internal error: size change")
+        L, d = self.layout, bytearray(self.data)
+
+        def put(table, record, src_off):
+            o = L.offset(table) + record * 0x18
+            d[o:o + 20] = hashlib.sha1(d[src_off:src_off + BLOCK]).digest()
+
+        idx, done, seen = entry["start"], 0, 0
+        while done < entry["size"]:
+            if idx == END_OF_CHAIN or seen > entry["blocks"]:
+                raise StfsError("broken block chain for " + entry["name"])
+            _, info = self.block_hash(idx)
+            o = L.offset(L.data_block(idx))
+            n = min(BLOCK, entry["size"] - done)
+            d[o:o + n] = payload[done:done + n]
+            t0 = self._active_table(idx, 0, d)
+            put(t0, idx % BPH0, o)
+            if self._top_level() >= 1:
+                t1 = self._active_table(idx, 1, d)
+                put(t1, (idx // BPH0) % BPH0, L.offset(t0))
+                if self._top_level() >= 2:
+                    put(self._active_table(idx, 2, d), (idx // BPH1) % BPH0, L.offset(t1))
+            done += n
+            seen += 1
+            idx = info & 0xFFFFFF
+        top = L.offset(self._active_table(0, self._top_level(), d))
+        d[OFF_VOLUME + 8:OFF_VOLUME + 28] = hashlib.sha1(d[top:top + BLOCK]).digest()
+        d[OFF_HEADER_HASH:OFF_HEADER_HASH + 20] = hashlib.sha1(d[OFF_CONTENT_TYPE:L.base]).digest()
+        return bytes(d)
 
     def thumbnail(self):
         size = struct.unpack_from(">I", self.data, OFF_THUMB_SIZE)[0]
@@ -399,11 +455,136 @@ def cmd_import(args):
     print(f"imported {slot} ({len(payload)} bytes) for player {xuid:016X}")
 
 
+# Profile packages and their XDBF ("GPD") records
+PROFILE = 0x00010000
+DASHBOARD_TITLE_ID = 0xFFFE07D1
+GPD_ACHIEVEMENT, GPD_SETTING, GPD_TITLE = 1, 3, 4
+ACHIEVEMENT_UNLOCKED = 0x00020000
+ACHIEVEMENT_EDITED = 0x00100000
+SETTING_GAMERCARD_CRED = 0x10040006
+SETTING_TITLE_CRED_EARNED = 0x10040038
+SETTING_TITLE_ACHIEVEMENTS_EARNED = 0x10040039
+
+
+def gpd_entries(gpd, name):
+    if len(gpd) < 0x18 or gpd[:4] != b"XDBF":
+        raise StfsError(name + " is damaged")
+    _, _, table_len, count, free_len, _ = struct.unpack_from(">6I", gpd, 0)
+    start = 0x18 + table_len * 18 + free_len * 8
+    if count > table_len or start > len(gpd):
+        raise StfsError(name + " is damaged")
+    out = []
+    for i in range(count):
+        ns, id_, off, ln = struct.unpack_from(">HQII", gpd, 0x18 + i * 18)
+        if start + off + ln > len(gpd):
+            raise StfsError(name + " is damaged")
+        out.append((ns, id_, start + off, ln))
+    return out
+
+
+def int_setting(gpd, entries, setting):
+    for ns, id_, off, ln in entries:
+        if (ns == GPD_SETTING and id_ == setting and ln >= 0x14
+                and struct.unpack_from(">I", gpd, off)[0] == setting and gpd[off + 8] == 1):
+            return off + 0x10
+    return -1
+
+
+def read_unlocked_achievements(saves_dir):
+    path = os.path.join(saves_dir, "achievements", f"{GTA4_TITLE_ID:08X}.toml")
+    out, current = {}, None
+    if not os.path.isfile(path):
+        return out
+    for line in open(path, encoding="utf-8"):
+        line = line.strip()
+        if line.startswith("[unlocked.") and line.endswith("]"):
+            try:
+                current = int(line[10:-1])
+                out[current] = 0
+            except ValueError:
+                current = None
+        elif current is not None and line.startswith("filetime"):
+            try:
+                out[current] = int(line.split("=", 1)[1])
+            except (IndexError, ValueError):
+                pass
+    return out
+
+
+def _add32(buf, off, delta):
+    struct.pack_into(">I", buf, off, (struct.unpack_from(">I", buf, off)[0] + delta) & 0xFFFFFFFF)
+
+
+def export_profile(pkg, unlocked):
+    """(data or None, added, gamerscore, already_there); mirrors SaveTransfer.exportProfile."""
+    if pkg.title_id != DASHBOARD_TITLE_ID or pkg.content_type != PROFILE:
+        raise StfsError("not a profile package")
+    files = {e["name"].upper(): e for e in pkg.entries() if not e["dir"]}
+    t_entry = files.get(f"{GTA4_TITLE_ID:08X}.GPD")
+    d_entry = files.get(f"{DASHBOARD_TITLE_ID:08X}.GPD")
+    if not t_entry or not d_entry:
+        raise StfsError("this profile has never played GTA IV on the 360")
+    title, dash = bytearray(pkg.read(t_entry)), bytearray(pkg.read(d_entry))
+    t_list, d_list = gpd_entries(title, "545407F2.gpd"), gpd_entries(dash, "FFFE07D1.gpd")
+    added = score = already = 0
+    for aid, when in sorted(unlocked.items()):
+        for ns, id_, off, ln in t_list:
+            if ns != GPD_ACHIEVEMENT or id_ != aid or ln < 0x1C:
+                continue
+            if struct.unpack_from(">I", title, off + 4)[0] != aid:
+                raise StfsError("545407F2.gpd is damaged")
+            flags = struct.unpack_from(">I", title, off + 0x10)[0]
+            if flags & ACHIEVEMENT_UNLOCKED:
+                already += 1
+                continue
+            if not when:
+                now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+                when = int(now * 10**7) + 116444736000000000
+            struct.pack_into(">IQ", title, off + 0x10,
+                             flags | ACHIEVEMENT_UNLOCKED | ACHIEVEMENT_EDITED, when)
+            added += 1
+            score += struct.unpack_from(">I", title, off + 0x0C)[0]
+    if not added:
+        return None, 0, 0, already
+    t_cred = int_setting(title, t_list, SETTING_TITLE_CRED_EARNED)
+    t_count = int_setting(title, t_list, SETTING_TITLE_ACHIEVEMENTS_EARNED)
+    cred = int_setting(dash, d_list, SETTING_GAMERCARD_CRED)
+    if min(t_cred, t_count, cred) < 0:
+        raise StfsError("unexpected profile layout (gamerscore settings missing)")
+    _add32(title, t_cred, score)
+    _add32(title, t_count, added)
+    _add32(dash, cred, score)
+    rec = [off for ns, id_, off, ln in d_list
+           if ns == GPD_TITLE and ln >= 0x28 and struct.unpack_from(">I", dash, off)[0] == GTA4_TITLE_ID]
+    if not rec:
+        raise StfsError("this profile has never played GTA IV on the 360")
+    r = rec[-1]
+    _add32(dash, r + 0x08, added)
+    _add32(dash, r + 0x10, score)
+    struct.pack_into(">H", dash, r + 0x14,
+                     (struct.unpack_from(">H", dash, r + 0x14)[0] + added) & 0xFFFF)
+    out = pkg.rewrite(t_entry, bytes(title))
+    out = ConPackage(out).rewrite(d_entry, bytes(dash))
+    return out, added, score, already
+
+
+def cmd_achievements(args):
+    pkg = ConPackage(open(args.profile, "rb").read())
+    data, added, score, already = export_profile(pkg, read_unlocked_achievements(args.saves_dir))
+    if data is None:
+        print(f"nothing to add: the profile already has the {already} achievement(s) unlocked here")
+        return
+    with open(args.out, "wb") as f:
+        f.write(data)
+    print(f"wrote {args.out}: {added} achievement(s), +{score} gamerscore "
+          f"({already} already on the profile). Rehash & Resign it before copying it to the 360.")
+
+
 def find_template(saves_dir, slot):
     d = os.path.join(saves_dir, TEMPLATE_DIR)
     names = sorted(os.listdir(d)) if os.path.isdir(d) else []
     exact = [n for n in names if n.endswith("_" + slot + ".con")]
-    pick = exact or [n for n in names if n.endswith(".con")]
+    pick = exact or [n for n in names if n.endswith(".con") and not n.startswith("PROFILE_")]
     return os.path.join(d, pick[0]) if pick else None
 
 
@@ -440,6 +621,8 @@ def main():
     a = sub.add_parser("export"); a.add_argument("saves_dir"); a.add_argument("slot")
     a.add_argument("out"); a.add_argument("--template"); a.add_argument("--xuid")
     a.set_defaults(fn=cmd_export)
+    a = sub.add_parser("achievements"); a.add_argument("profile"); a.add_argument("saves_dir")
+    a.add_argument("out"); a.set_defaults(fn=cmd_achievements)
     args = p.parse_args()
     try:
         args.fn(args)

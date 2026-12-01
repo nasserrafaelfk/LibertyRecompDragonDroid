@@ -36,6 +36,13 @@ import java.util.Locale;
  * and console IDs. The result is rehashed but not re-signed: the console accepts
  * it after "Rehash &amp; Resign" in Horizon or Velocity.</p>
  *
+ * <p>Achievements live in the console's profile package
+ * ({@code Content/<profile>/FFFE07D1/00010000/<profile>}), not in saves. Import
+ * keeps an imported profile in {@code saves/xbox360/}; {@link #exportProfile}
+ * marks the game's unlocks (from {@code saves/achievements/545407F2.toml}) in its
+ * GTA IV and dashboard records the way the console records an offline unlock,
+ * edits the package in place and rehashes it. It also needs Rehash &amp; Resign.</p>
+ *
  * <p>{@code tools/save_transfer/gta4_save_transfer.py} implements the same steps
  * for a PC; keep the two in sync.</p>
  */
@@ -49,8 +56,24 @@ final class SaveTransfer {
     private static final int END_OF_CHAIN = 0xFFFFFF;
     private static final int HEADER_SIZE = 0x148;   // XCONTENT_AGGREGATE_DATA
     private static final int DEVICE_HDD = 1;
-    /** Largest package accepted; GTA IV saves are under 1 MB. */
+    /** Largest package accepted; GTA IV saves are under 1 MB, profiles a few MB. */
     static final int MAX_PACKAGE_BYTES = 16 * 1024 * 1024;
+    static final int MAX_PROFILE_BYTES = 64 * 1024 * 1024;
+
+    // Profile package (Content/<profile>/FFFE07D1/00010000/<profile>) and the
+    // XDBF ("GPD") records inside it: one per title, plus the dashboard's.
+    private static final int PROFILE = 0x00010000;
+    static final int DASHBOARD_TITLE_ID = 0xFFFE07D1;
+    static final String PROFILE_PREFIX = "PROFILE_";
+    private static final int GPD_ACHIEVEMENT = 1;
+    private static final int GPD_SETTING = 3;
+    private static final int GPD_TITLE = 4;
+    /** Achievement flags as the console sets them for an offline unlock. */
+    private static final int ACHIEVEMENT_UNLOCKED = 0x00020000;
+    private static final int ACHIEVEMENT_EDITED = 0x00100000;
+    private static final long SETTING_GAMERCARD_CRED = 0x10040006L;
+    private static final long SETTING_TITLE_CRED_EARNED = 0x10040038L;
+    private static final long SETTING_TITLE_ACHIEVEMENTS_EARNED = 0x10040039L;
 
     static final String IDENTITY_FILE = "liberty_live_identity.bin";
     private static final byte[] IDENTITY_MAGIC =
@@ -82,6 +105,8 @@ final class SaveTransfer {
         long xuid;
         File backup;
         int bytes;
+        /** A profile package (kept for exporting achievements), not a save. */
+        boolean profile;
     }
 
     // ------------------------------------------------------------ STFS layout
@@ -272,6 +297,268 @@ final class SaveTransfer {
         boolean isGta4Save() {
             return titleId == GTA4_TITLE_ID && contentType == SAVED_GAME;
         }
+
+        boolean isProfile() {
+            return titleId == DASHBOARD_TITLE_ID && contentType == PROFILE;
+        }
+
+        Entry find(String name) throws TransferException {
+            for (Entry e : entries()) {
+                if (!e.directory && e.name.equalsIgnoreCase(name)) return e;
+            }
+            return null;
+        }
+
+        // -------------------------------------------------- in-place rewrite
+
+        private int topLevel() {
+            return totalBlocks > BPH1 ? 2 : totalBlocks > BPH0 ? 1 : 0;
+        }
+
+        /** Physical block of the active hash table at {@code level} covering data block {@code idx}. */
+        private long activeTable(long idx, int level) throws TransferException {
+            int second = rootActive && !readOnly ? 1 : 0;
+            for (int l = topLevel(); l > level; --l) {
+                int record = (int) ((l == 2 ? idx / BPH1 : idx / BPH0) % BPH0);
+                int i = info(layout.hashBlock(idx, l) + second, record);
+                second = !readOnly && (i & 0x40000000) != 0 ? 1 : 0;
+            }
+            return layout.hashBlock(idx, level) + second;
+        }
+
+        private void putHash(long table, int record, byte[] source, int offset) throws TransferException {
+            long o = entryOffset(table, record);
+            long block = layout.offset(table);
+            if (block + BLOCK > data.length) throw new TransferException("damaged package (hash table)");
+            System.arraycopy(sha1(source, offset, BLOCK), 0, data, (int) o, 20);
+        }
+
+        /** Recomputes the hash chain above data block {@code idx} after it changed. */
+        private void rehash(long idx) throws TransferException {
+            long t0 = activeTable(idx, 0);
+            putHash(t0, (int) (idx % BPH0), data, (int) layout.offset(layout.dataBlock(idx)));
+            if (topLevel() >= 1) {
+                long t1 = activeTable(idx, 1);
+                putHash(t1, (int) ((idx / BPH0) % BPH0), data, (int) layout.offset(t0));
+                if (topLevel() >= 2) {
+                    putHash(activeTable(idx, 2), (int) ((idx / BPH1) % BPH0), data, (int) layout.offset(t1));
+                }
+            }
+        }
+
+        /**
+         * Overwrites {@code entry}'s contents with {@code payload} of the same
+         * size, in its existing blocks, and rehashes the package (not re-signed).
+         */
+        void rewrite(Entry entry, byte[] payload) throws TransferException {
+            if (payload.length != entry.size) throw new TransferException("internal error: size change");
+            int idx = entry.start;
+            int done = 0;
+            int seen = 0;
+            while (done < entry.size) {
+                if (idx == END_OF_CHAIN || seen > entry.blocks) {
+                    throw new TransferException("damaged package (broken block chain)");
+                }
+                int hash = hashEntry(idx);
+                int next = be32(data, hash + 0x14) & 0xFFFFFF;
+                long o = layout.offset(layout.dataBlock(idx));
+                if (o + BLOCK > data.length) throw new TransferException("damaged package (truncated)");
+                int n = Math.min(BLOCK, entry.size - done);
+                System.arraycopy(payload, done, data, (int) o, n);
+                rehash(idx);
+                done += n;
+                ++seen;
+                idx = next;
+            }
+            long top = activeTable(0, topLevel());
+            System.arraycopy(sha1(data, (int) layout.offset(top), BLOCK), 0, data, OFF_VOLUME + 8, 20);
+            System.arraycopy(sha1(data, OFF_CONTENT_TYPE, layout.base - OFF_CONTENT_TYPE), 0,
+                    data, OFF_HEADER_HASH, 20);
+        }
+    }
+
+    // ------------------------------------------------------------ achievements
+
+    /** One entry of an XDBF (GPD) file: namespace, id, absolute offset, length. */
+    private static final class GpdEntry {
+        int namespace;
+        long id;
+        int offset;
+        int length;
+    }
+
+    private static List<GpdEntry> gpdEntries(byte[] gpd, String name) throws TransferException {
+        if (gpd.length < 0x18 || be32(gpd, 0) != 0x58444246) {
+            throw new TransferException(name + " in the profile is damaged");
+        }
+        int tableLength = be32(gpd, 8), count = be32(gpd, 12), freeLength = be32(gpd, 16);
+        long dataStart = 0x18L + tableLength * 18L + freeLength * 8L;
+        if (tableLength < 0 || count < 0 || count > tableLength || freeLength < 0 || dataStart > gpd.length) {
+            throw new TransferException(name + " in the profile is damaged");
+        }
+        List<GpdEntry> out = new ArrayList<>();
+        for (int i = 0; i < count; ++i) {
+            int o = 0x18 + i * 18;
+            GpdEntry e = new GpdEntry();
+            e.namespace = ((gpd[o] & 0xFF) << 8) | (gpd[o + 1] & 0xFF);
+            e.id = be64(gpd, o + 2);
+            e.offset = (int) (dataStart + (be32(gpd, o + 10) & 0xFFFFFFFFL));
+            e.length = be32(gpd, o + 14);
+            if (e.offset < dataStart || e.length < 0 || (long) e.offset + e.length > gpd.length) {
+                throw new TransferException(name + " in the profile is damaged");
+            }
+            out.add(e);
+        }
+        return out;
+    }
+
+    /** A setting entry's 32-bit integer value offset, after checking its id and type. */
+    private static int intSetting(byte[] gpd, List<GpdEntry> entries, long id) {
+        for (GpdEntry e : entries) {
+            if (e.namespace == GPD_SETTING && e.id == id && e.length >= 0x14
+                    && (be32(gpd, e.offset) & 0xFFFFFFFFL) == id && gpd[e.offset + 8] == 1) {
+                return e.offset + 0x10;
+            }
+        }
+        return -1;
+    }
+
+    /** Achievements the game unlocked, by id, with their unlock times (FILETIME). */
+    static java.util.Map<Integer, Long> readUnlockedAchievements(File saves) throws IOException {
+        java.util.Map<Integer, Long> out = new java.util.TreeMap<>();
+        File file = new File(new File(saves, "achievements"),
+                String.format(Locale.ROOT, "%08X.toml", GTA4_TITLE_ID));
+        if (!file.isFile()) return out;
+        String text = new String(readFile(file, 1 << 20), StandardCharsets.UTF_8);
+        Integer current = null;
+        for (String raw : text.split("\n")) {
+            String line = raw.trim();
+            if (line.startsWith("[unlocked.") && line.endsWith("]")) {
+                try {
+                    current = Integer.parseInt(line.substring(10, line.length() - 1).trim());
+                    out.put(current, 0L);
+                } catch (NumberFormatException e) {
+                    current = null;
+                }
+            } else if (current != null && line.startsWith("filetime")) {
+                int eq = line.indexOf('=');
+                try {
+                    out.put(current, Long.parseLong(line.substring(eq + 1).trim()));
+                } catch (NumberFormatException | IndexOutOfBoundsException ignored) {
+                }
+            }
+        }
+        return out;
+    }
+
+    static final class ProfileExport {
+        byte[] data;
+        long profileId;
+        int added;
+        int gamerscore;
+        int alreadyThere;
+    }
+
+    private static File findProfileTemplate(File saves) {
+        File[] files = new File(saves, TEMPLATE_DIR).listFiles();
+        if (files == null) return null;
+        Arrays.sort(files);
+        for (File f : files) {
+            if (f.isFile() && f.getName().startsWith(PROFILE_PREFIX) && f.getName().endsWith(".con")) return f;
+        }
+        return null;
+    }
+
+    static boolean hasProfileTemplate(File saves) {
+        return findProfileTemplate(saves) != null;
+    }
+
+    /**
+     * The imported 360 profile with every achievement the game unlocked here
+     * marked as unlocked (offline, the way the console records it), and the
+     * title's and profile's achievement counts and gamerscore updated.
+     * Rehashed, not re-signed. {@code data} is null when nothing is new.
+     */
+    static ProfileExport exportProfile(File saves) throws IOException {
+        File templateFile = findProfileTemplate(saves);
+        if (templateFile == null) {
+            throw new TransferException("Import your Xbox 360 profile first (Content/<profile>/"
+                    + "FFFE07D1/00010000/<profile>).");
+        }
+        Package pkg = new Package(readFile(templateFile, MAX_PROFILE_BYTES));
+        if (!pkg.isProfile()) throw new TransferException("the stored 360 profile is not a profile package");
+        java.util.Map<Integer, Long> unlocked = readUnlockedAchievements(saves);
+
+        String titleName = String.format(Locale.ROOT, "%08X.gpd", GTA4_TITLE_ID);
+        String dashName = String.format(Locale.ROOT, "%08X.gpd", DASHBOARD_TITLE_ID);
+        Entry titleEntry = pkg.find(titleName);
+        Entry dashEntry = pkg.find(dashName);
+        if (titleEntry == null || dashEntry == null) {
+            throw new TransferException("This profile has never played GTA IV on the 360. Start "
+                    + "the game once on the console with this profile, then export again.");
+        }
+        byte[] title = pkg.read(titleEntry);
+        byte[] dash = pkg.read(dashEntry);
+        List<GpdEntry> titleEntries = gpdEntries(title, titleName);
+        List<GpdEntry> dashEntries = gpdEntries(dash, dashName);
+
+        ProfileExport result = new ProfileExport();
+        result.profileId = pkg.profileId;
+        for (java.util.Map.Entry<Integer, Long> u : unlocked.entrySet()) {
+            for (GpdEntry e : titleEntries) {
+                if (e.namespace != GPD_ACHIEVEMENT || e.id != u.getKey() || e.length < 0x1C) continue;
+                if (be32(title, e.offset + 4) != u.getKey()) {
+                    throw new TransferException(titleName + " in the profile is damaged");
+                }
+                int flags = be32(title, e.offset + 0x10);
+                if ((flags & ACHIEVEMENT_UNLOCKED) != 0) {
+                    ++result.alreadyThere;
+                } else {
+                    long when = u.getValue() != 0 ? u.getValue() : nowFileTime();
+                    putBe32(title, e.offset + 0x10, flags | ACHIEVEMENT_UNLOCKED | ACHIEVEMENT_EDITED);
+                    putBe32(title, e.offset + 0x14, (int) (when >>> 32));
+                    putBe32(title, e.offset + 0x18, (int) when);
+                    ++result.added;
+                    result.gamerscore += be32(title, e.offset + 0x0C);
+                }
+            }
+        }
+        if (result.added == 0) return result;
+
+        // The title's own earned totals, and the dashboard's title entry and
+        // overall gamerscore, as the console keeps them after an unlock.
+        int titleCred = intSetting(title, titleEntries, SETTING_TITLE_CRED_EARNED);
+        int titleCount = intSetting(title, titleEntries, SETTING_TITLE_ACHIEVEMENTS_EARNED);
+        int cred = intSetting(dash, dashEntries, SETTING_GAMERCARD_CRED);
+        if (titleCred < 0 || titleCount < 0 || cred < 0) {
+            throw new TransferException("unexpected profile layout (gamerscore settings missing)");
+        }
+        putBe32(title, titleCred, be32(title, titleCred) + result.gamerscore);
+        putBe32(title, titleCount, be32(title, titleCount) + result.added);
+        putBe32(dash, cred, be32(dash, cred) + result.gamerscore);
+        int titleRecord = -1;
+        for (GpdEntry e : dashEntries) {
+            if (e.namespace == GPD_TITLE && e.length >= 0x28 && be32(dash, e.offset) == GTA4_TITLE_ID) {
+                titleRecord = e.offset;
+            }
+        }
+        if (titleRecord < 0) {
+            throw new TransferException("This profile has never played GTA IV on the 360. Start "
+                    + "the game once on the console with this profile, then export again.");
+        }
+        putBe32(dash, titleRecord + 0x08, be32(dash, titleRecord + 0x08) + result.added);
+        putBe32(dash, titleRecord + 0x10, be32(dash, titleRecord + 0x10) + result.gamerscore);
+        int counted = ((dash[titleRecord + 0x14] & 0xFF) << 8) | (dash[titleRecord + 0x15] & 0xFF);
+        putBe16(dash, titleRecord + 0x14, counted + result.added);
+
+        pkg.rewrite(titleEntry, title);
+        pkg.rewrite(dashEntry, dash);
+        result.data = pkg.data;
+        return result;
+    }
+
+    private static long nowFileTime() {
+        return System.currentTimeMillis() * 10000L + 116444736000000000L;
     }
 
     // ------------------------------------------------------------ build a package
@@ -441,6 +728,28 @@ final class SaveTransfer {
     /** Installs a 360 save package into {@code saves}. The game must not be running. */
     static ImportResult importPackage(byte[] data, File saves) throws IOException {
         Package pkg = new Package(data);
+        if (pkg.isProfile()) {
+            // Kept only as the base for exporting achievements; check that it reads.
+            Entry dash = pkg.find(String.format(Locale.ROOT, "%08X.gpd", DASHBOARD_TITLE_ID));
+            if (dash == null) throw new TransferException("this profile package has no dashboard record");
+            gpdEntries(pkg.read(dash), "the dashboard record");
+            File templates = new File(saves, TEMPLATE_DIR);
+            if (!templates.isDirectory() && !templates.mkdirs()) throw new IOException("cannot create " + templates);
+            File[] old = templates.listFiles();
+            if (old != null) {
+                for (File f : old) {
+                    if (f.getName().startsWith(PROFILE_PREFIX)) //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                }
+            }
+            writeFile(new File(templates, String.format(Locale.ROOT, "%s%016X.con", PROFILE_PREFIX,
+                    pkg.profileId)), data);
+            ImportResult result = new ImportResult();
+            result.profile = true;
+            result.xuid = pkg.profileId;
+            result.bytes = data.length;
+            return result;
+        }
         if (!pkg.isGta4Save()) {
             throw new TransferException(String.format(Locale.ROOT,
                     "this is not a GTA IV save (title %08X, content type %08X)",
@@ -529,7 +838,7 @@ final class SaveTransfer {
         Arrays.sort(files);
         File any = null;
         for (File f : files) {
-            if (!f.isFile() || !f.getName().endsWith(".con")) continue;
+            if (!f.isFile() || !f.getName().endsWith(".con") || f.getName().startsWith(PROFILE_PREFIX)) continue;
             if (!slot.isEmpty() && f.getName().endsWith("_" + slot + ".con")) return f;
             if (any == null) any = f;
         }
@@ -558,7 +867,7 @@ final class SaveTransfer {
         byte[] buffer = new byte[1 << 16];
         int read;
         while ((read = in.read(buffer)) > 0) {
-            if (bytes.size() + read > limit) throw new TransferException("the file is too large to be a save");
+            if (bytes.size() + read > limit) throw new TransferException("the file is too large to be a save or profile");
             bytes.write(buffer, 0, read);
         }
         return bytes.toByteArray();

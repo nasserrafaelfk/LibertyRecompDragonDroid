@@ -72,6 +72,7 @@ public class LauncherActivity extends Activity {
     private static final int REQUEST_DRIVER_ZIP = 1;
     private static final int REQUEST_SAVE_IMPORT = 2;
     private static final int REQUEST_SAVE_EXPORT = 3;
+    private static final int REQUEST_PROFILE_EXPORT = 4;
     private static final String GAME_PROCESS_SUFFIX = ":game";
     /** Largest driver package accepted, unpacked. */
     private static final long MAX_DRIVER_BYTES = 256L * 1024 * 1024;
@@ -911,6 +912,14 @@ public class LauncherActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_PROFILE_EXPORT) {
+            SaveTransfer.ProfileExport profile = mPendingProfile;
+            mPendingProfile = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && profile != null) {
+                writeProfile(profile, data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_DRIVER_ZIP || resultCode != RESULT_OK || data == null
                 || data.getData() == null) {
             return;
@@ -1043,6 +1052,8 @@ public class LauncherActivity extends Activity {
 
     private TextView mSavesNote;
     private String mExportSlot;
+    /** Profile with achievements merged, waiting for the user to pick where to save it. */
+    private SaveTransfer.ProfileExport mPendingProfile;
 
     private File savesDir() {
         return new File(mDataRoot, "LibertyRecomp/saves");
@@ -1060,7 +1071,9 @@ public class LauncherActivity extends Activity {
         card.addView(title);
         card.addView(text("Import: pick the save package(s) copied from the console, e.g. "
                 + "Content/E000.../545407F2/00000001/SGTA400. A save already in that slot is "
-                + "moved to saves/backup/ first.", 12, R.color.picker_muted), matchWrap(dp(2)));
+                + "moved to saves/backup/ first. To send achievements back too, also import "
+                + "your profile: Content/E000.../FFFE07D1/00010000/E000...", 12,
+                R.color.picker_muted), matchWrap(dp(2)));
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
@@ -1141,13 +1154,22 @@ public class LauncherActivity extends Activity {
             stopGameProcess();
             StringBuilder report = new StringBuilder();
             int imported = 0;
+            int savesImported = 0;
             for (Uri uri : uris) {
                 String name = displayName(uri);
                 try (InputStream in = getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new IOException("the file could not be opened");
-                    byte[] bytes = SaveTransfer.readStream(in, SaveTransfer.MAX_PACKAGE_BYTES);
+                    byte[] bytes = SaveTransfer.readStream(in, SaveTransfer.MAX_PROFILE_BYTES);
                     SaveTransfer.ImportResult result = SaveTransfer.importPackage(bytes, savesDir());
                     ++imported;
+                    if (result.profile) {
+                        report.append(name).append(String.format(Locale.ROOT,
+                                ": Xbox 360 profile %016X kept. Exports now offer to send "
+                                + "your achievements to it.\n", result.xuid));
+                        Log.i(TAG, "imported 360 profile (" + result.bytes + " bytes)");
+                        continue;
+                    }
+                    ++savesImported;
                     report.append(name).append(": imported as slot ").append(result.slot);
                     if (result.backup != null) {
                         report.append(" (the previous save is in saves/backup/")
@@ -1161,12 +1183,13 @@ public class LauncherActivity extends Activity {
                 }
             }
             final int count = imported;
+            final int saveCount = savesImported;
             mMain.post(() -> {
                 setBusy(false, null);
                 new AlertDialog.Builder(this)
-                        .setTitle(count > 0 ? "Saves imported" : "Nothing imported")
+                        .setTitle(saveCount > 0 ? "Saves imported" : count > 0 ? "Imported" : "Nothing imported")
                         .setMessage(report.toString().trim()
-                                + (count > 0 ? "\n\nLoad it from the game's Load Game menu." : ""))
+                                + (saveCount > 0 ? "\n\nLoad it from the game's Load Game menu." : ""))
                         .setPositiveButton("OK", null)
                         .show();
             });
@@ -1229,6 +1252,7 @@ public class LauncherActivity extends Activity {
         setBusy(true, "Exporting save...");
         new Thread(() -> {
             String message;
+            boolean ok = false;
             try {
                 byte[] bytes = SaveTransfer.exportSlot(savesDir(), slot);
                 try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
@@ -1238,9 +1262,91 @@ public class LauncherActivity extends Activity {
                 message = "Exported " + slot + ". On a PC, open it in Horizon or Velocity, use "
                         + "Rehash & Resign, then copy it to Content/<profile>/545407F2/00000001/"
                         + slot + " on the console's storage.";
+                ok = true;
             } catch (IOException | RuntimeException e) {
                 Log.e(TAG, "save export failed", e);
                 message = "Export failed: " + e.getMessage();
+            }
+            final String finalMessage = message;
+            final boolean offerAchievements = ok && SaveTransfer.hasProfileTemplate(savesDir());
+            final boolean hintProfile = ok && !offerAchievements;
+            mMain.post(() -> {
+                setBusy(false, null);
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                        .setMessage(finalMessage + (hintProfile
+                                ? "\n\nTo send your achievements too, import your 360 profile "
+                                  + "(Content/<profile>/FFFE07D1/00010000/<profile>) once."
+                                : ""));
+                if (offerAchievements) {
+                    dialog.setPositiveButton("Export achievements too", (d, w) -> exportAchievements())
+                            .setNegativeButton("Done", null);
+                } else {
+                    dialog.setPositiveButton("OK", null);
+                }
+                dialog.show();
+            });
+        }, "SaveExport").start();
+    }
+
+    /** Merges the game's unlocked achievements into the imported 360 profile, then asks where to save it. */
+    @SuppressWarnings("deprecation")
+    private void exportAchievements() {
+        setBusy(true, "Preparing achievements...");
+        new Thread(() -> {
+            SaveTransfer.ProfileExport profile = null;
+            String error = null;
+            try {
+                profile = SaveTransfer.exportProfile(savesDir());
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "achievement export failed", e);
+                error = "Achievement export failed: " + e.getMessage();
+            }
+            final SaveTransfer.ProfileExport result = profile;
+            final String message = error;
+            mMain.post(() -> {
+                setBusy(false, null);
+                if (message != null || result == null || result.data == null) {
+                    new AlertDialog.Builder(this)
+                            .setMessage(message != null ? message
+                                    : "Nothing new to send: your 360 profile already has the "
+                                      + (result == null ? 0 : result.alreadyThere)
+                                      + " achievement(s) unlocked here.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                    return;
+                }
+                mPendingProfile = result;
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/octet-stream");
+                intent.putExtra(Intent.EXTRA_TITLE, String.format(Locale.ROOT, "%016X", result.profileId));
+                try {
+                    startActivityForResult(intent, REQUEST_PROFILE_EXPORT);
+                } catch (Exception e) {
+                    mPendingProfile = null;
+                    toast("No file picker is available on this device.");
+                }
+            });
+        }, "AchievementExport").start();
+    }
+
+    private void writeProfile(SaveTransfer.ProfileExport profile, Uri target) {
+        setBusy(true, "Exporting achievements...");
+        new Thread(() -> {
+            String message;
+            try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
+                if (out == null) throw new IOException("the file could not be created");
+                SaveTransfer.write(out, profile.data);
+                String id = String.format(Locale.ROOT, "%016X", profile.profileId);
+                message = "Exported your profile with " + profile.added + " new achievement(s) (+"
+                        + profile.gamerscore + " gamerscore). On a PC, open it in Horizon or Velocity, "
+                        + "use Rehash & Resign, then replace Content/" + id + "/FFFE07D1/00010000/"
+                        + id + " on the console's storage (keep a backup of the old one). The "
+                        + "console uploads them as offline unlocks the next time the profile "
+                        + "signs in to Xbox Live.";
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "profile export failed", e);
+                message = "Achievement export failed: " + e.getMessage();
             }
             final String finalMessage = message;
             mMain.post(() -> {
@@ -1250,7 +1356,7 @@ public class LauncherActivity extends Activity {
                         .setPositiveButton("OK", null)
                         .show();
             });
-        }, "SaveExport").start();
+        }, "ProfileExport").start();
     }
 
     // ------------------------------------------------------------------- play
