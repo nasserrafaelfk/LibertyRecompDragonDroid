@@ -2447,6 +2447,11 @@ static_assert(sizeof(NativeSharedConstants) == 0x500);
 static_assert(sizeof(NativeSharedConstants) % NativeConstantUploadTracker::kRegisterBytes == 0);
 
 struct NativeDrawDescriptorKey {
+  // Content hash of every field below, set once by Seal() where the key is
+  // built. Each key is hashed by several containers per frame (1.2 KB each
+  // time) and compared in full on every probe; with the hash stored first,
+  // a probe of a different key stops at the first word. All keys are sealed.
+  uint64_t hash = 0;
   uint64_t layout_epoch = 0;
   // One incarnation per real image in each shader slot. Dimensions remain part
   // of the typed view arrays; recycled VkImageView handles cannot alias a key.
@@ -2457,23 +2462,19 @@ struct NativeDrawDescriptorKey {
   std::array<VkImageView, kShaderTextureCount> images_cube{};
   std::array<VkSampler, kShaderTextureCount> samplers{};
 
+  uint64_t ContentHash() const noexcept {
+    return XXH3_64bits(&layout_epoch, sizeof(*this) - sizeof(hash));
+  }
+  void Seal() noexcept { hash = ContentHash(); }
   bool operator==(const NativeDrawDescriptorKey&) const = default;
 };
+// ContentHash covers the struct from layout_epoch on as raw bytes.
+static_assert(sizeof(NativeDrawDescriptorKey) ==
+              2 * sizeof(uint64_t) + kShaderTextureCount * (sizeof(uint64_t) + 5 * sizeof(void*)));
 
 struct NativeDrawDescriptorKeyHash {
   size_t operator()(const NativeDrawDescriptorKey& key) const noexcept {
-    uint64_t hash = 0;
-    auto add = [&hash](const auto& value) {
-      hash = XXH3_64bits_withSeed(&value, sizeof(value), hash);
-    };
-    add(key.layout_epoch);
-    add(key.image_lifetimes);
-    add(key.images_2d);
-    add(key.images_2d_array);
-    add(key.images_3d);
-    add(key.images_cube);
-    add(key.samplers);
-    return size_t(hash);
+    return size_t(key.hash ? key.hash : key.ContentHash());
   }
 };
 
@@ -20563,6 +20564,7 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       previous_prepared_draw = &command;
       if (use_prepared_draw_cache) prepared_draw_cache[prepared_slot] = &command;
     } else {
+      descriptor_key.Seal();
       cached_draws.emplace_back(&command, std::move(descriptor_key));
       if (reuse_cached_bindings && !command.temporal_scene_binding && !TvCommandRole(command)) {
         previous_prepared_draw = &command;
