@@ -1550,6 +1550,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   void StopNativePipelineCompiler();
   void ReplayNativePipelineRecipes();
   void LoadNativePipelineRecipes();
+  void TranslateIndexedPipelineRecipes();
   VkPipeline PublishNativePipeline(const NativePipelineKey& key, VkPipeline pipeline,
                                     uint64_t compile_ticks);
   void RecordNativePipelineTiming(uint64_t compile_ticks, uint64_t wait_ticks = 0);

@@ -14,16 +14,25 @@
 
 namespace rex::graphics::gta4_native {
 
-// One compiler, with bounded admission including unconsumed results. Callers
-// publish results on their owner thread. Stop joins the active driver call;
-// shader modules, layouts, caches and the device must outlive this object.
+// Background compiler with bounded admission including unconsumed results.
+// Callers publish results on their owner thread. Stop joins the active driver
+// calls; shader modules, layouts, caches and the device must outlive this
+// object. Jobs must be safe to run on any thread (Vulkan pipeline creation is).
+//
+// A caller that demands a job (Take with wait) never queues behind other work:
+// a job no worker has started yet runs inline on the caller's thread, and only
+// a job already being compiled is waited for.
 template <typename Key, typename Result, typename Hash>
 class NativePipelineCompiler {
  public:
   using Compile = std::function<Result()>;
-  explicit NativePipelineCompiler(size_t capacity, std::function<void()> idle = {})
-      : capacity_(std::max<size_t>(capacity, 1)), idle_(std::move(idle)),
-        thread_([this] { Run(); }) {}
+  explicit NativePipelineCompiler(size_t capacity, std::function<void()> idle = {},
+                                  size_t threads = 1)
+      : capacity_(std::max<size_t>(capacity, 1)), idle_(std::move(idle)) {
+    threads = std::clamp<size_t>(threads, 1, 8);
+    threads_.reserve(threads);
+    for (size_t i = 0; i < threads; ++i) threads_.emplace_back([this] { Run(); });
+  }
   ~NativePipelineCompiler() { Stop(); }
   NativePipelineCompiler(const NativePipelineCompiler&) = delete;
   NativePipelineCompiler& operator=(const NativePipelineCompiler&) = delete;
@@ -56,8 +65,9 @@ class NativePipelineCompiler {
     return true;
   }
 
-  // Demand promotes an existing speculative job, preserving exact deduplication.
-  // No renderer state or Vulkan lifetime is changed while waiting.
+  // Demand takes an existing (possibly speculative) job, preserving exact
+  // deduplication. No renderer state or Vulkan lifetime is changed while
+  // waiting or compiling inline.
   std::optional<Result> Take(const Key& key, bool wait) {
     std::unique_lock lock(mutex_);
     const auto found = jobs_.find(key);
@@ -66,13 +76,28 @@ class NativePipelineCompiler {
     }
     const auto job = found->second;
     if (wait && !job->result) {
-      const auto queued = std::find(queue_.begin(), queue_.end(), key);
-      if (queued != queue_.end() && queued != queue_.begin()) {
-        queue_.erase(queued);
-        queue_.push_front(key);
+      if (!job->started) {
+        // Not picked up by a worker: compile here rather than waiting for the
+        // workers' current (often speculative) jobs to finish first.
+        if (const auto queued = std::find(queue_.begin(), queue_.end(), key);
+            queued != queue_.end()) {
+          queue_.erase(queued);
+        }
+        job->started = true;
+        Compile compile = std::move(job->compile);
+        lock.unlock();
+        Result result{};
+        try {
+          if (compile) result = compile();
+        } catch (...) {
+          // Same contract as a worker: an unsuccessful job, never termination.
+        }
+        lock.lock();
+        job->result = std::move(result);
+        changed_.notify_all();
+      } else {
+        changed_.wait(lock, [&] { return job->result.has_value() || stopping_; });
       }
-      changed_.notify_all();
-      changed_.wait(lock, [&] { return job->result.has_value() || stopping_; });
     }
     if (!job->result) {
       return std::nullopt;
@@ -111,8 +136,10 @@ class NativePipelineCompiler {
       queue_.clear();
       changed_.notify_all();
     }
-    if (thread_.joinable()) {
-      thread_.join();
+    for (std::thread& thread : threads_) {
+      if (thread.joinable()) {
+        thread.join();
+      }
     }
   }
 
@@ -120,6 +147,7 @@ class NativePipelineCompiler {
   struct Job {
     Compile compile;
     std::optional<Result> result;
+    bool started = false;
   };
   void Run() {
     std::unique_lock lock(mutex_);
@@ -131,29 +159,33 @@ class NativePipelineCompiler {
       const Key key = queue_.front();
       queue_.pop_front();
       const auto job = jobs_.at(key);
-      active_ = true;
+      job->started = true;
+      Compile compile = std::move(job->compile);
+      ++active_;
       lock.unlock();
       Result result{};
       try {
-        result = job->compile();
+        if (compile) result = compile();
       } catch (...) {
         // Allocation/cache I/O failure is an unsuccessful job, never process
         // termination on a background thread. The owner retains exact fallback.
       }
       lock.lock();
       job->result = std::move(result);
-      job->compile = {};
-      active_ = false;
+      --active_;
       changed_.notify_all();
-      if (!stopping_ && queue_.empty() && idle_) {
-        active_ = true;
+      // One idle callback at a time, after the last worker drains the queue.
+      if (!stopping_ && queue_.empty() && !active_ && !idle_running_ && idle_) {
+        idle_running_ = true;
+        ++active_;
         lock.unlock();
         try {
           idle_();
         } catch (...) {
         }
         lock.lock();
-        active_ = false;
+        --active_;
+        idle_running_ = false;
         changed_.notify_all();
       }
     }
@@ -164,10 +196,11 @@ class NativePipelineCompiler {
   mutable std::mutex mutex_;
   std::condition_variable changed_;
   bool stopping_ = false;
-  bool active_ = false;
+  bool idle_running_ = false;
+  size_t active_ = 0;
   std::deque<Key> queue_;
   std::unordered_map<Key, std::shared_ptr<Job>, Hash> jobs_;
-  std::thread thread_;
+  std::vector<std::thread> threads_;
 };
 
 }  // namespace rex::graphics::gta4_native
