@@ -46,6 +46,39 @@ but not re-signed. On a PC:
 
 Consoles that skip signature checks (RGH/JTAG) take the exported package directly.
 
+## Achievements (0.5.9.4 and newer)
+
+Achievements are not stored in saves. The console keeps them in your **profile package**,
+`Content/<profile ID>/FFFE07D1/00010000/<profile ID>`, which holds one record per game played plus
+the dashboard's record of your gamerscore. Get it off the console the same way as a save (copy the
+profile to a USB drive in the dashboard, or use Horizon/Velocity).
+
+1. **Import from 360...** and pick the profile package. The launcher keeps a copy in
+   `LibertyRecomp/saves/xbox360/` and says *Xbox 360 profile ... kept*. You only need to do this
+   again if the profile changed on the console since.
+2. **Export to 360...** a save as usual. When it is done, choose **Export achievements too** and
+   pick where to save the profile.
+3. On a PC, open the exported profile in **Horizon** (or Velocity) and use **Rehash & Resign**.
+4. **Back up the profile file on the console**, then replace it with the exported one, at
+   `Content/<profile ID>/FFFE07D1/00010000/<profile ID>`.
+
+What the export changes:
+
+- Every achievement unlocked in the game (`LibertyRecomp/saves/achievements/545407F2.toml`) that
+  the profile does not have yet is marked unlocked, the way the console records an *offline*
+  unlock, with the time it was unlocked in the game.
+- GTA IV's earned count and gamerscore, the dashboard's entry for GTA IV and the profile's total
+  gamerscore go up by the same amounts.
+- Nothing is ever locked again, and the rest of the profile is untouched: the file is edited in
+  place and its checksums are recomputed.
+- If every achievement unlocked here is already on the profile, the launcher says so and writes
+  nothing.
+
+The console uploads the new unlocks as offline unlocks the next time the profile signs in to Xbox
+Live. This has been checked against a real profile (structure and checksums before and after), but
+not yet on a console after Rehash & Resign. Keep the backup until the profile signs in and shows
+the new achievements.
+
 ## On a PC instead
 
 `tools/save_transfer/gta4_save_transfer.py` does the same with Python 3 and nothing else.
@@ -60,6 +93,14 @@ python tools/save_transfer/gta4_save_transfer.py export saves SGTA400 SGTA400_fo
 
 Copy the `saves` folder back after an import. `export` uses the package that `import` keeps in
 `saves/xbox360/`, or any GTA IV package from the same profile given with `--template`.
+
+For achievements, pass the profile package and the `saves` folder:
+
+```
+python tools/save_transfer/gta4_save_transfer.py achievements E0000XXXXXXXXXXX saves E0000XXXXXXXXXXX_for_360
+```
+
+The result is the same file the launcher writes, and it needs Rehash & Resign the same way.
 
 ## Cleaning up
 
@@ -82,8 +123,9 @@ last file the game opened (lines with `[PortableSave]`).
   360 often have an empty one. In that case the import names the save
   `Xbox 360 save - <date it was made on the 360>`, in the same `name - MM/dd/yy HH:mm:ss` form the
   game uses. Once you save over it in the game, it gets the game's own name (the mission name).
-- Only the story saves (`SGTA4xx`) are converted. The 360 profile's own data (achievements,
-  settings in the profile's GPD) is not.
+- Save import and export convert only the story saves (`SGTA4xx`). Achievements go one way,
+  from the game to the 360 profile (see [Achievements](#achievements-0594-and-newer)). The
+  profile's other data, such as its settings, is not converted.
 - Only GTA IV saves (title `545407F2`) are accepted. Episode saves (The Lost and Damned, The
   Ballad of Gay Tony) have not been tried.
 - The game here runs with Title Update 8. Saves from a console that has the same update are the
