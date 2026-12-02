@@ -31,7 +31,10 @@ enum class PauseTabShoulderEdge : uint8_t {
   kSimultaneous,
 };
 
-constexpr std::array<uint32_t, 7> kPauseTabScreens = {3, 4, 5, 6, 7, 8, 9};
+// Screens that the retail tab bar handler (sub_8214F230) cycles through,
+// read from its two jump tables: offline 3 > 2 > 4 > 5 > 7 > 8 > 0 > 3, in a
+// network session 3 > 2 > 5 > 7 > 8 > 1 > 3. Screens 6 and 9 are not tabs.
+constexpr std::array<uint32_t, 8> kPauseTabScreens = {0, 1, 2, 3, 4, 5, 7, 8};
 
 constexpr bool IsPauseTabScreen(uint32_t screen) noexcept {
   for (uint32_t candidate : kPauseTabScreens) {
@@ -59,21 +62,41 @@ constexpr PauseTabShoulderEdge ClassifyPauseTabShoulderEdge(
   return PauseTabShoulderEdge::kNone;
 }
 
-constexpr bool ResolvePauseTab(uint32_t current_screen, PauseTabDirection direction,
-                               uint32_t& target_screen) noexcept {
-  for (std::size_t index = 0; index < kPauseTabScreens.size(); ++index) {
-    if (kPauseTabScreens[index] != current_screen) {
-      continue;
-    }
-    if (direction == PauseTabDirection::kPrevious) {
-      target_screen = index == 0 ? kPauseTabScreens.back() : kPauseTabScreens[index - 1];
-    } else {
-      target_screen = index + 1 == kPauseTabScreens.size() ? kPauseTabScreens.front()
-                                                           : kPauseTabScreens[index + 1];
-    }
-    return true;
+// The shoulder buttons switch tabs by running the retail tab bar handler
+// with its own left/right navigation queries answered, so the tab order, the
+// highlighted header tab (tab bar state +24) and the per-tab side effects stay
+// retail. These are the return addresses of its sub_8224FFC8 event queries.
+constexpr uint32_t kTabBarHandlerAddress = 0x8214F230;
+constexpr uint32_t kTabBarLeftQueryReturn = 0x8214F264;   // event 2
+constexpr uint32_t kTabBarRightQueryReturn = 0x8214F3D4;  // event 3
+constexpr uint32_t kTabBarSelectQueryReturn = 0x8214F614;  // event 8
+constexpr uint32_t kFrontendEventLeft = 2;
+constexpr uint32_t kFrontendEventRight = 3;
+
+enum class ForcedQuery : uint8_t {
+  kNotForced,  // not part of a shoulder-driven handler call: query normally
+  kPressed,
+  kReleased,
+};
+
+// While the handler runs for a shoulder press, its query for the requested
+// direction reports a press and every other query in it reports none, so a
+// held D-pad or the select query cannot add a second action to the same call.
+constexpr ForcedQuery ResolveForcedTabQuery(bool forcing, PauseTabDirection direction,
+                                            uint32_t caller, uint32_t event) noexcept {
+  if (!forcing) {
+    return ForcedQuery::kNotForced;
   }
-  return false;
+  const bool left = caller == kTabBarLeftQueryReturn && event == kFrontendEventLeft;
+  const bool right = caller == kTabBarRightQueryReturn && event == kFrontendEventRight;
+  if ((left && direction == PauseTabDirection::kPrevious) ||
+      (right && direction == PauseTabDirection::kNext)) {
+    return ForcedQuery::kPressed;
+  }
+  if (left || right || caller == kTabBarSelectQueryReturn) {
+    return ForcedQuery::kReleased;
+  }
+  return ForcedQuery::kNotForced;
 }
 
 struct StockLayout {

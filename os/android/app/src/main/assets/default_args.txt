@@ -15,3 +15,7 @@
 --gta4_native_max_queued_frames=3
 # The 30 FPS guard (environment reflection rate only now) is off by default.
 --gta4_fps_guard=0
+# Per-draw texture descriptor sets. The indexed (bindless) backend shows
+# one-frame wrong textures outdoors on every Turnip build tested (Mesa 26.0 to
+# 27.0, Adreno 740); the cached backend does not and costs about the same CPU.
+--gta4_native_descriptor_backend=cached

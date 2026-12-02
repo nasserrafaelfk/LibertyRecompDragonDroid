@@ -1550,6 +1550,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   void StopNativePipelineCompiler();
   void ReplayNativePipelineRecipes();
   void LoadNativePipelineRecipes();
+  void TranslateIndexedPipelineRecipes();
   VkPipeline PublishNativePipeline(const NativePipelineKey& key, VkPipeline pipeline,
                                     uint64_t compile_ticks);
   void RecordNativePipelineTiming(uint64_t compile_ticks, uint64_t wait_ticks = 0);
@@ -2221,10 +2222,14 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::unordered_map<uint32_t, uint32_t> vector_font_ids_;
   NativeVirtualResourceRegistry virtual_resource_registry_;
   uint64_t next_texture_generation_ = 1;
-  std::mutex command_capture_mutex_;
+  // Taken twice per title command (thousands per frame) by the title's render
+  // thread; on its own cache line so the recorder's use of neighbouring
+  // members (texture/buffer maps) does not pull the line away between the
+  // lock and the unlock.
+  alignas(64) std::mutex command_capture_mutex_;
   // State commands absorbed since the last queued command (command_capture_mutex_).
   std::vector<uint8_t> producer_pending_state_;
-  std::mutex device_snapshot_mutex_;
+  alignas(64) std::mutex device_snapshot_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const std::vector<uint8_t>>> last_device_snapshots_;
   std::unordered_set<uint32_t> initialized_constant_capture_devices_;
   // Last device known to be in the set above, so the per-draw check and

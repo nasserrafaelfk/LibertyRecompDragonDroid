@@ -131,6 +131,8 @@ to the running game, not to the launcher.
 - **Controls.** An XInput (Xbox-layout) gamepad is strongly recommended: the built-in controls
   of a handheld, or an Xbox controller over Bluetooth or USB. Without a controller, an on-screen
   Xbox gamepad appears instead (see [Controls](../../README.md#controls)).
+- **Xbox 360 saves.** The launcher's *Xbox 360 saves* panel imports saves from the console and
+  exports them back. Do not copy console files into `saves/` by hand. See [SAVES.md](SAVES.md).
 
 ## Upgrading to a newer version
 

@@ -133,17 +133,32 @@ TEST_CASE("GTA IV frontend restores primary only when advanced leaves Display",
   CHECK_FALSE(policy::ShouldRestorePrimaryBeforeSwitch(policy::Page::kPrimary, 7, 8));
 }
 
-TEST_CASE("GTA IV pause tabs advance, reverse and wrap", "[system][gta4][frontend][input]") {
-  uint32_t target = 0;
-  CHECK(policy::ResolvePauseTab(3, policy::PauseTabDirection::kPrevious, target));
-  CHECK(target == 9);
-  CHECK(policy::ResolvePauseTab(9, policy::PauseTabDirection::kNext, target));
-  CHECK(target == 3);
-  CHECK(policy::ResolvePauseTab(7, policy::PauseTabDirection::kPrevious, target));
-  CHECK(target == 6);
-  CHECK(policy::ResolvePauseTab(7, policy::PauseTabDirection::kNext, target));
-  CHECK(target == 8);
-  CHECK_FALSE(policy::ResolvePauseTab(0, policy::PauseTabDirection::kNext, target));
+TEST_CASE("GTA IV pause tabs are the retail tab bar screens", "[system][gta4][frontend][input]") {
+  for (uint32_t screen : {0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u}) {
+    CHECK(policy::IsPauseTabScreen(screen));
+  }
+  CHECK_FALSE(policy::IsPauseTabScreen(6));
+  CHECK_FALSE(policy::IsPauseTabScreen(9));
+}
+
+TEST_CASE("GTA IV shoulder tab switch answers only the tab bar queries",
+          "[system][gta4][frontend][input]") {
+  using Q = policy::ForcedQuery;
+  constexpr auto kPrev = policy::PauseTabDirection::kPrevious;
+  constexpr auto kNext = policy::PauseTabDirection::kNext;
+  constexpr uint32_t kLeft = policy::kTabBarLeftQueryReturn;
+  constexpr uint32_t kRight = policy::kTabBarRightQueryReturn;
+  constexpr uint32_t kSelect = policy::kTabBarSelectQueryReturn;
+  // Not forcing: everything goes to the real input.
+  CHECK(policy::ResolveForcedTabQuery(false, kPrev, kLeft, 2) == Q::kNotForced);
+  // The requested direction is pressed, the other one and select are not.
+  CHECK(policy::ResolveForcedTabQuery(true, kPrev, kLeft, 2) == Q::kPressed);
+  CHECK(policy::ResolveForcedTabQuery(true, kPrev, kRight, 3) == Q::kReleased);
+  CHECK(policy::ResolveForcedTabQuery(true, kNext, kRight, 3) == Q::kPressed);
+  CHECK(policy::ResolveForcedTabQuery(true, kNext, kLeft, 2) == Q::kReleased);
+  CHECK(policy::ResolveForcedTabQuery(true, kNext, kSelect, 8) == Q::kReleased);
+  // Queries from anywhere else are left alone.
+  CHECK(policy::ResolveForcedTabQuery(true, kNext, 0x82250000, 3) == Q::kNotForced);
 }
 
 TEST_CASE("GTA IV pause tab shoulders use rising edges", "[system][gta4][frontend][input]") {

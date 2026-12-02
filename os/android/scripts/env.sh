@@ -18,7 +18,17 @@ export ANDROID_HOME
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export NDK_VER="${NDK_VER:-29.0.14206865}"
 export ANDROID_NDK="${ANDROID_NDK:-$ANDROID_HOME/ndk/$NDK_VER}"
-export JAVA_HOME="${JAVA_HOME:-/c/Program Files/Android/Android Studio/jbr}"
+if [ -z "${JAVA_HOME:-}" ]; then
+  # Android Studio's bundled JDK, else a standalone Temurin 17/21 (Gradle 8.11
+  # runs on JDK 17-23).
+  JAVA_HOME="/c/Program Files/Android/Android Studio/jbr"
+  if [ ! -d "$JAVA_HOME" ]; then
+    for _jdk in "/c/Program Files/Eclipse Adoptium"/jdk-21* "/c/Program Files/Eclipse Adoptium"/jdk-17*; do
+      if [ -x "$_jdk/bin/java.exe" ]; then JAVA_HOME="$_jdk"; break; fi
+    done
+  fi
+fi
+export JAVA_HOME
 
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) _host=windows-x86_64 ;;

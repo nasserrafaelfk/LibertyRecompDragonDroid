@@ -18,6 +18,14 @@ python "$APP_DIR/scripts/materialize_symlinks.py"
 # inline LSE atomics instead of outline-atomic calls, and native ELF TLS
 # (API 29+) instead of emulated TLS. Both are hot in the guest thread.
 CPU_FLAGS="-march=armv8.2-a -fno-emulated-tls"
+# PGO profiles recorded on a Snapdragon 8 Gen 2 (glue/rexglue-sdk-main/gta4-recomp/pgo):
+# GAME_PGO for the recompiled game (libmain), RENDERER_PGO for the native
+# renderer. Setting either to empty (GAME_PGO=) builds that library without one.
+PGO_DIR="$REPO/glue/rexglue-sdk-main/gta4-recomp/pgo"
+GAME_PGO="${GAME_PGO-$PGO_DIR/libmain-drive.profdata}"
+RENDERER_PGO="${RENDERER_PGO-$PGO_DIR/rexgpu.profdata}"
+[ -n "$GAME_PGO" ] && [ -f "$GAME_PGO" ] && GAME_PGO="$(cygpath -am "$GAME_PGO")" || GAME_PGO=""
+[ -n "$RENDERER_PGO" ] && [ -f "$RENDERER_PGO" ] && RENDERER_PGO="$(cygpath -am "$RENDERER_PGO")" || RENDERER_PGO=""
 if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD_DIR/CMakeCache.txt"; then
   echo "== configuring $BUILD_TYPE in $BUILD_DIR"
   cmake -S "$REPO" -B "$BUILD_DIR" -G Ninja \
@@ -32,6 +40,8 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD
     -DLIBERTY_RECOMP_ANDROID_RUNTIME_ASSETS=ON \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DLIBERTY_ANDROID_PGO="$GAME_PGO" \
+    -DLIBERTY_ANDROID_RENDERER_PGO="$RENDERER_PGO" \
     -DREXGLUE_ENABLE_TRACY=OFF \
     -DGTA4_NATIVE_SPIRV_VAL="$(cygpath -m "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")" \
     -DGTA4_NATIVE_GLSLANG_VALIDATOR="$(cygpath -m "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")" \
@@ -50,9 +60,23 @@ if [ "${DIRECT_CALLS_ENABLE:-0}" = "1" ]; then
 else
   python "$(cygpath -m "$DIRECT_CALLS")" undo
 fi
+# Keep the profile settings current in an existing build directory.
+if [ -f "$BUILD_DIR/CMakeCache.txt" ] &&
+   { ! grep -qx "LIBERTY_ANDROID_PGO:STRING=$GAME_PGO" "$BUILD_DIR/CMakeCache.txt" ||
+     ! grep -qx "LIBERTY_ANDROID_RENDERER_PGO:STRING=$RENDERER_PGO" "$BUILD_DIR/CMakeCache.txt"; }; then
+  cmake -B "$BUILD_DIR" -DLIBERTY_ANDROID_PGO="$GAME_PGO" \
+    -DLIBERTY_ANDROID_RENDERER_PGO="$RENDERER_PGO" >/dev/null
+fi
 echo "== building with $JOBS jobs"
 # Every behaviour-changing cvar must be in the hack registry (safe mode).
-python "$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py" || { echo "!! hack registry check failed"; exit 1; }
+# The checker was never published upstream (the repo ignores *.py); skip it
+# with a warning where it is missing instead of failing the build.
+HACK_CHECK="$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py"
+if [ -f "$HACK_CHECK" ]; then
+  python "$HACK_CHECK" || { echo "!! hack registry check failed"; exit 1; }
+else
+  echo "-- hack registry check skipped: $(basename "$HACK_CHECK") is not in this checkout"
+fi
 cmake --build "$BUILD_DIR" --target LibertyRecomp -- -j"$JOBS" || { echo "!! native build failed"; exit 1; }
 
 echo "== staging libraries"

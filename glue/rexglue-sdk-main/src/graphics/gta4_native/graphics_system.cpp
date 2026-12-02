@@ -293,6 +293,20 @@ REXCVAR_DEFINE_BOOL(gta4_native_buffer_validation_per_frame, true, "GTA IV/Graph
 REXCVAR_DEFINE_BOOL(gta4_native_assembly_constant_bound, true, "GTA IV/Graphics/Native Renderer",
                     "Size the frame's constant arena from counts kept while the worker assembles "
                     "the frame, instead of walking every command before recording");
+REXCVAR_DEFINE_UINT32(gta4_native_pipeline_compiler_threads, 2, "GTA IV/Graphics/Native Renderer",
+                      "Background pipeline compiler threads (prewarm and speculative compiles). "
+                      "A pipeline a frame needs is compiled on the spot unless one of these is "
+                      "already building it")
+    .range(1, 4)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gta4_native_translate_indexed_recipes, true, "GTA IV/Graphics/Native Renderer",
+                    "Cached descriptor backend: prewarm pipelines learned under the indexed "
+                    "backend too, rebuilt with the cached pipeline layout (same shaders)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gta4_native_cached_binding_reuse, true, "GTA IV/Graphics/Native Renderer",
+                    "Cached descriptor backend: a draw whose texture inputs equal an earlier "
+                    "draw's (since the last resolve swap) takes that draw's descriptor sets "
+                    "instead of rebuilding and hashing its own tuple");
 REXCVAR_DEFINE_BOOL(gta4_native_prepared_binding_cache, true, "GTA IV/Graphics/Native Renderer",
                     "Reuse texture bindings prepared for any recent draw with identical inputs, "
                     "not only the immediately preceding draw");
@@ -352,7 +366,11 @@ REXCVAR_DEFINE_BOOL(gta4_native_lazy_resolves, false, "GTA IV/Graphics/Native Re
 REXCVAR_DEFINE_BOOL(gta4_native_keep_draw_state, true, "GTA IV/Graphics/Native Renderer",
                     "Keep the cached pipeline, descriptor and dynamic state across clears and "
                     "phase markers, which bind nothing");
-REXCVAR_DEFINE_BOOL(gta4_native_skip_repeated_clears, true, "GTA IV/Graphics/Native Renderer",
+// Off by default: on the AYN Odin 2 (Adreno 740) a skipped clear left stale
+// depth under the pause menu after some play, hiding menu text and the footer
+// behind a black shape; with it off the menu stayed clean (2026-11-30). The
+// writer-serial check misses some write to the depth target.
+REXCVAR_DEFINE_BOOL(gta4_native_skip_repeated_clears, false, "GTA IV/Graphics/Native Renderer",
                     "Skip a clear when its attachments already hold that clear (same value, same "
                     "or larger rectangle) and nothing wrote them since");
 REXCVAR_DEFINE_BOOL(gta4_native_skip_invisible_draws, true, "GTA IV/Graphics/Native Renderer",
@@ -387,6 +405,12 @@ REXCVAR_DEFINE_UINT32(gta4_native_loop_watchdog_budget, 16384, "GTA IV/Graphics/
 // with it skipped, five dives and bridge play stayed clean.
 REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "2673E2AF", "GTA IV/Graphics/Native Renderer",
                       "Comma-separated pixel shader hash prefixes whose draws are not recorded");
+REXCVAR_DEFINE_BOOL(gta4_native_debug_draw_drops, false, "GTA IV/Diagnostics",
+                    "Log pixel shaders whose draws vanish for one frame, and frames with draws "
+                    "that were not recorded (Android)");
+REXCVAR_DEFINE_STRING(gta4_native_debug_draw_dump, "", "GTA IV/Diagnostics",
+                      "Trigger file; when it exists, the next draw census logs every draw "
+                      "of that frame and deletes it (Android)");
 REXCVAR_DEFINE_UINT32(gta4_native_debug_skip_gpu_range, 0, "GTA IV/Diagnostics",
                       "TEMP: skip draws of one GPU range (performance::GpuRange + 1; 0 = none)");
 REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_real, true, "GTA IV/Graphics/Native Renderer",
@@ -2423,6 +2447,11 @@ static_assert(sizeof(NativeSharedConstants) == 0x500);
 static_assert(sizeof(NativeSharedConstants) % NativeConstantUploadTracker::kRegisterBytes == 0);
 
 struct NativeDrawDescriptorKey {
+  // Content hash of every field below, set once by Seal() where the key is
+  // built. Each key is hashed by several containers per frame (1.2 KB each
+  // time) and compared in full on every probe; with the hash stored first,
+  // a probe of a different key stops at the first word. All keys are sealed.
+  uint64_t hash = 0;
   uint64_t layout_epoch = 0;
   // One incarnation per real image in each shader slot. Dimensions remain part
   // of the typed view arrays; recycled VkImageView handles cannot alias a key.
@@ -2433,23 +2462,19 @@ struct NativeDrawDescriptorKey {
   std::array<VkImageView, kShaderTextureCount> images_cube{};
   std::array<VkSampler, kShaderTextureCount> samplers{};
 
+  uint64_t ContentHash() const noexcept {
+    return XXH3_64bits(&layout_epoch, sizeof(*this) - sizeof(hash));
+  }
+  void Seal() noexcept { hash = ContentHash(); }
   bool operator==(const NativeDrawDescriptorKey&) const = default;
 };
+// ContentHash covers the struct from layout_epoch on as raw bytes.
+static_assert(sizeof(NativeDrawDescriptorKey) ==
+              2 * sizeof(uint64_t) + kShaderTextureCount * (sizeof(uint64_t) + 5 * sizeof(void*)));
 
 struct NativeDrawDescriptorKeyHash {
   size_t operator()(const NativeDrawDescriptorKey& key) const noexcept {
-    uint64_t hash = 0;
-    auto add = [&hash](const auto& value) {
-      hash = XXH3_64bits_withSeed(&value, sizeof(value), hash);
-    };
-    add(key.layout_epoch);
-    add(key.image_lifetimes);
-    add(key.images_2d);
-    add(key.images_2d_array);
-    add(key.images_3d);
-    add(key.images_cube);
-    add(key.samplers);
-    return size_t(hash);
+    return size_t(key.hash ? key.hash : key.ContentHash());
   }
 };
 
@@ -6320,6 +6345,351 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
   auto log_frame_batch = [this](std::string_view boundary, const NativeCommand& boundary_command,
                                 uint32_t submitted_frame, size_t queued_after_boundary) {
 #if REX_PLATFORM_ANDROID
+    if (REXCVAR_GET(gta4_native_debug_draw_drops)) {
+      // Diagnostic (gta4_native_debug_draw_drops): count the title's draws per pixel
+      // shader for each frame (batches add up until the present), and report a
+      // shader whose draws vanish for exactly one frame while the frames on
+      // either side agree. Such a frame was missing those draws already in
+      // what the title submitted, before recording.
+      // Keyed by vertex shader, pixel shader and colour target size, so a
+      // single object's few draws (a car body: one to three per shader) form
+      // their own group. Not by render phase: phase labels come from title
+      // markers and change between frames for the same draws, which showed up
+      // as false drops.
+      struct Group {
+        uint64_t vs = 0, ps = 0;
+        uint32_t phase = 0, width = 0, height = 0, count = 0;
+      };
+      using Counts = std::unordered_map<uint64_t, Group>;
+      static Counts building, older, middle;
+      static uint32_t older_frame = 0, middle_frame = 0;
+      // Per object: indexed draws keyed by index buffer, index range, base
+      // vertex, first vertex buffer and target size, so an object that is
+      // missing from (or only present in) one frame shows up by itself.
+      struct Object {
+        uint32_t count = 0, width = 0, height = 0, index_count = 0, caller = 0, origin = 0;
+        uint32_t ib = 0, vb = 0;
+        uint32_t tex[8] = {};
+        uint64_t gen[8] = {};
+        uint64_t vh = 0, ph = 0;
+        uint64_t vs = 0, ps = 0;
+      };
+      using Objects = std::unordered_map<uint64_t, Object>;
+      static Objects objects_building, objects_older, objects_middle;
+      static uint32_t draws_building = 0, draws_older = 0, draws_middle = 0;
+      static uint64_t objects_frame_serial = 0;
+      // First draw of each pass (colour and depth target sizes): its vertex
+      // and pixel constant hashes (content hashes while
+      // gta4_native_lazy_constant_hash=false), to catch a pass drawn with
+      // another camera or constants for one frame.
+      struct PassFirst {
+        uint64_t vh = 0, ph = 0, vs = 0, ps = 0;
+      };
+      using Passes = std::map<uint64_t, PassFirst>;
+      static Passes passes_building, passes_older, passes_middle;
+      for (const NativeCommand& pending : current_frame_) {
+        if (pending.type != CommandType::kDrawPrimitive &&
+            pending.type != CommandType::kDrawPrimitiveUp &&
+            pending.type != CommandType::kDrawIndexedPrimitive) {
+          continue;
+        }
+        ++draws_building;
+        {
+          const auto& pc = pending.snapshot_render_targets[0];
+          const auto& pd = pending.snapshot_depth_stencil;
+          const uint64_t pass = (uint64_t(pc.width) << 48) | (uint64_t(pc.height) << 32) |
+                                (uint64_t(pd.width) << 16) | pd.height;
+          if (!passes_building.contains(pass)) {
+            const auto* pp = pending.pipeline_state.get();
+            passes_building[pass] = {
+                pending.vertex_constants_hash, pending.pixel_constants_hash,
+                pp && pp->vertex_shader_resource ? pp->vertex_shader_resource->hash : 0,
+                pp && pp->pixel_shader_resource ? pp->pixel_shader_resource->hash : 0};
+          }
+        }
+        if (pending.type == CommandType::kDrawIndexedPrimitive && pending.index_buffer &&
+            pending.bytes.size() >= sizeof(DrawIndexedPrimitiveCommand)) {
+          DrawIndexedPrimitiveCommand d{};
+          std::memcpy(&d, pending.bytes.data(), sizeof(d));
+          const auto& ct = pending.snapshot_render_targets[0];
+          const auto& dt = pending.snapshot_depth_stencil;
+          const uint32_t w = ct.width ? ct.width : dt.width;
+          const uint32_t h = ct.height ? ct.height : dt.height;
+          const uint32_t vb = pending.vertex_buffers[0] ? pending.vertex_buffers[0]->handle : 0;
+          uint64_t k = pending.index_buffer->handle;
+          const auto mix = [&k](uint64_t v) {
+            k ^= v + 0x9E3779B97F4A7C15ull + (k << 6) + (k >> 2);
+          };
+          mix(d.start_index);
+          mix(d.index_count);
+          mix(uint32_t(d.base_vertex));
+          mix(vb);
+          mix((uint64_t(w) << 32) | h);
+          // Each repeat of the same geometry in a frame is its own object.
+          static std::unordered_map<uint64_t, uint32_t> occurrences;
+          static uint64_t occurrence_frame = UINT64_MAX;
+          if (occurrence_frame != objects_frame_serial) {
+            occurrences.clear();
+            occurrence_frame = objects_frame_serial;
+          }
+          mix(occurrences[k]++);
+          Object& o = objects_building[k];
+          ++o.count;
+          o.width = w;
+          o.height = h;
+          o.index_count = d.index_count;
+          o.caller = d.caller;
+          o.origin = d.origin_flags;
+          o.vh = pending.vertex_constants_hash;
+          o.ph = pending.pixel_constants_hash;
+          for (uint32_t t = 0; t < 8; ++t) {
+            const auto& texture = pending.textures[t];
+            o.tex[t] = texture ? texture->handle : 0;
+            o.gen[t] = texture ? texture->generation : 0;
+          }
+          o.ib = pending.index_buffer->handle;
+          o.vb = vb;
+          const auto* pp = pending.pipeline_state.get();
+          o.vs = pp && pp->vertex_shader_resource ? pp->vertex_shader_resource->hash : 0;
+          o.ps = pp && pp->pixel_shader_resource ? pp->pixel_shader_resource->hash : 0;
+        }
+        const auto* p = pending.pipeline_state.get();
+        const uint64_t vs = p && p->vertex_shader_resource ? p->vertex_shader_resource->hash : 0;
+        const uint64_t ps = p && p->pixel_shader_resource ? p->pixel_shader_resource->hash : 0;
+        const auto& c = pending.snapshot_render_targets[0];
+        const uint32_t phase = uint32_t(pending.render_phase);
+        const uint64_t key = ps ^ (vs * 0x9E3779B97F4A7C15ull) ^ (uint64_t(c.width) << 32) ^
+                             (uint64_t(c.height) << 16);
+        Group& group = building[key];
+        group.vs = vs;
+        group.ps = ps;
+        group.phase = phase;
+        group.width = c.width;
+        group.height = c.height;
+        ++group.count;
+      }
+      if (boundary == "present") {
+        // Structure of the off-screen passes (reflections, shadow map copy):
+        // render target switches as handle@EDRAM-base, clears and resolves,
+        // plus whether the frame draws scene water. Logged whenever it
+        // differs from the previous frame, to catch the one-frame wrong
+        // reflection / full-shadow frames seen outdoors.
+        {
+          static std::string last_structure;
+          static uint32_t unchanged_frames = 0;
+          std::string structure;
+          bool has_water = false;
+          uint32_t last_rt = UINT32_MAX, last_ds = UINT32_MAX;
+          // Latest generation resolved into each texture so far this frame, and
+          // draws that sample such a texture at another generation.
+          std::unordered_map<uint32_t, uint64_t> resolved;
+          std::unordered_map<uint32_t, uint64_t> sampled_mismatch;
+          const auto offscreen = [](const SurfaceDescriptor& s) {
+            return s.handle && (s.width <= 512 || s.width >= 2048);
+          };
+          for (const NativeCommand& pending : current_frame_) {
+            const auto& c = pending.snapshot_render_targets[0];
+            const auto& d = pending.snapshot_depth_stencil;
+            const bool draw = pending.type == CommandType::kDrawPrimitive ||
+                              pending.type == CommandType::kDrawPrimitiveUp ||
+                              pending.type == CommandType::kDrawIndexedPrimitive;
+            if (draw && pending.pipeline_state && pending.pipeline_state->pixel_shader_resource &&
+                pending.pipeline_state->pixel_shader_resource->water_surface) {
+              has_water = true;
+            }
+            if (draw) {
+              for (const auto& texture : pending.textures) {
+                if (!texture) continue;
+                const auto found = resolved.find(texture->handle);
+                if (found != resolved.end() && found->second != texture->generation)
+                  sampled_mismatch[texture->handle] = texture->generation;
+              }
+            }
+            if (pending.type == CommandType::kResolve &&
+                pending.bytes.size() >= sizeof(ResolveCommand)) {
+              ResolveCommand resolve{};
+              std::memcpy(&resolve, pending.bytes.data(), sizeof(resolve));
+              if (offscreen(resolve.source)) {
+                structure += fmt::format(" R{:08X}@{:X}>{:08X}", resolve.source.handle,
+                                         resolve.source.base, resolve.destination_texture);
+                if (resolve.destination_point_valid)
+                  structure += fmt::format("+{},{}", resolve.destination_point.x,
+                                           resolve.destination_point.y);
+                if (resolve.source_rectangle_valid)
+                  structure += fmt::format("[{},{},{},{}]", resolve.source_rectangle.left,
+                                           resolve.source_rectangle.top,
+                                           resolve.source_rectangle.right,
+                                           resolve.source_rectangle.bottom);
+                structure += fmt::format("f{:08X}", resolve.destination_fetch[1]);
+              }
+              if (pending.resolve_destination) {
+                resolved[resolve.destination_texture] = pending.resolve_destination->generation;
+              }
+              continue;
+            }
+            if (!draw && pending.type != CommandType::kClear) continue;
+            if (!offscreen(c) && !offscreen(d)) {
+              last_rt = last_ds = UINT32_MAX;
+              continue;
+            }
+            if (pending.type == CommandType::kClear) {
+              structure += fmt::format(" C{:08X}@{:X}/{:08X}@{:X}", c.handle, c.base, d.handle,
+                                       d.base);
+              last_rt = last_ds = UINT32_MAX;
+              continue;
+            }
+            if (c.handle != last_rt || d.handle != last_ds) {
+              structure += fmt::format(" D{:08X}@{:X}/{:08X}@{:X}:{}x{}", c.handle, c.base,
+                                       d.handle, d.base, c.width ? c.width : d.width,
+                                       c.height ? c.height : d.height);
+              last_rt = c.handle;
+              last_ds = d.handle;
+            }
+          }
+          structure += has_water ? " water" : " nowater";
+          for (const auto& [handle, generation] : sampled_mismatch) {
+            REXLOG_WARN("refl-stale-sample: frame={} texture={:08X} sampled={} resolved={}",
+                        submitted_frame, handle, generation, resolved[handle]);
+          }
+          if (structure != last_structure) {
+            REXLOG_WARN("refl-structure: frame={} after={}{}", submitted_frame, unchanged_frames,
+                        structure);
+            last_structure = std::move(structure);
+            unchanged_frames = 0;
+          } else {
+            ++unchanged_frames;
+          }
+        }
+        for (const auto& [key, before_group] : older) {
+          const uint32_t before = before_group.count;
+          const auto after_it = building.find(key);
+          const uint32_t after = after_it == building.end() ? 0 : after_it->second.count;
+          const auto mid_it = middle.find(key);
+          const uint32_t mid = mid_it == middle.end() ? 0 : mid_it->second.count;
+          // Small groups must match exactly on both sides and vanish
+          // completely, so objects entering or leaving the view do not count.
+          const bool dropped = before < 4
+              ? after == before && mid == 0
+              : !(after * 4 < before * 3 || before * 4 < after * 3) &&
+                    mid * 4 <= std::min(before, after);
+          if (dropped) {
+            REXLOG_WARN(
+                "draw-drop: frame={} phase={} target={}x{} vs={:016X} ps={:016X} draws {} -> {} "
+                "-> {}",
+                middle_frame, RenderPhaseName(RenderPhase(before_group.phase)),
+                before_group.width, before_group.height, before_group.vs, before_group.ps,
+                before, mid, after);
+          }
+        }
+        {
+          // Objects missing from exactly the middle frame (n -> 0 -> n) and
+          // objects present only in it (0 -> n -> 0).
+          uint32_t missing = 0, appearing = 0;
+          std::string missing_text, appearing_text;
+          const auto describe = [](const Object& o) {
+            return fmt::format(" [{}x{} idx={} ib={:08X} vb={:08X} vs={:08X} ps={:08X} lr={:08X} o={}]",
+                               o.width, o.height, o.index_count, o.ib, o.vb, uint32_t(o.vs >> 32),
+                               uint32_t(o.ps >> 32), o.caller, o.origin);
+          };
+          for (const auto& [k, o] : objects_older) {
+            const auto a = objects_building.find(k);
+            if (a == objects_building.end() || a->second.count != o.count) continue;
+            if (objects_middle.contains(k)) continue;
+            if (missing++ < 6) missing_text += describe(o);
+          }
+          for (const auto& [k, o] : objects_middle) {
+            if (objects_older.contains(k) || objects_building.contains(k)) continue;
+            if (appearing++ < 6) appearing_text += describe(o);
+          }
+          // Same object whose vertex or pixel constants differ only in the
+          // middle frame (content hashes need gta4_native_lazy_constant_hash=false).
+          uint32_t constant_spikes = 0, constant_stable = 0;
+          std::string constant_text;
+          for (const auto& [k, m] : objects_middle) {
+            const auto a = objects_older.find(k);
+            const auto b = objects_building.find(k);
+            if (a == objects_older.end() || b == objects_building.end()) continue;
+            const bool v_stable = a->second.vh == b->second.vh;
+            const bool p_stable = a->second.ph == b->second.ph;
+            if (v_stable && p_stable) ++constant_stable;
+            const bool v_spike = v_stable && m.vh != a->second.vh;
+            const bool p_spike = p_stable && m.ph != a->second.ph;
+            if (v_spike || p_spike) {
+              if (constant_spikes++ < 4)
+                constant_text += fmt::format(" {}{}", v_spike ? "V" : "", p_spike ? "P" : "") +
+                                 describe(m);
+            }
+          }
+          if (constant_spikes) {
+            REXLOG_WARN("object-constant-spike: frame={} objects={} of {} stable{}", middle_frame,
+                        constant_spikes, constant_stable, constant_text);
+          }
+          // Same object, same draw count, but a texture stage bound to another
+          // handle or resource generation only in the middle frame.
+          uint32_t texture_spikes = 0;
+          for (const auto& [k, m] : objects_middle) {
+            if (m.count != 1) continue;
+            const auto a = objects_older.find(k);
+            const auto b = objects_building.find(k);
+            if (a == objects_older.end() || b == objects_building.end() || a->second.count != 1 ||
+                b->second.count != 1) {
+              continue;
+            }
+            for (uint32_t t = 0; t < 8; ++t) {
+              const Object& before = a->second;
+              const Object& after = b->second;
+              if (before.tex[t] != after.tex[t] || before.gen[t] != after.gen[t]) continue;
+              if (m.tex[t] == before.tex[t] && m.gen[t] == before.gen[t]) continue;
+              if (texture_spikes++ < 8) {
+                REXLOG_WARN("texture-spike: frame={} stage={} handle {:08X}@{} -> {:08X}@{}{}",
+                            middle_frame, t, before.tex[t], before.gen[t], m.tex[t], m.gen[t],
+                            describe(m));
+              }
+            }
+          }
+          if (missing) {
+            REXLOG_WARN("object-drop: frame={} missing={} draws={}/{}/{}{}", middle_frame, missing,
+                        draws_older, draws_middle, draws_building, missing_text);
+          }
+          if (appearing && missing) {
+            REXLOG_WARN("object-appear: frame={} appearing={}{}", middle_frame, appearing,
+                        appearing_text);
+          }
+          objects_older = std::move(objects_middle);
+          objects_middle = std::move(objects_building);
+          objects_building.clear();
+          draws_older = draws_middle;
+          draws_middle = draws_building;
+          draws_building = 0;
+          ++objects_frame_serial;
+          for (const auto& [pass, m] : passes_middle) {
+            const auto a = passes_older.find(pass);
+            const auto b = passes_building.find(pass);
+            if (a == passes_older.end() || b == passes_building.end()) continue;
+            const PassFirst& x = a->second;
+            const PassFirst& y = b->second;
+            if (x.vs != m.vs || y.vs != m.vs || x.ps != m.ps || y.ps != m.ps) continue;
+            const bool v_spike = x.vh == y.vh && m.vh != x.vh;
+            const bool p_spike = x.ph == y.ph && m.ph != x.ph;
+            if (v_spike || p_spike) {
+              REXLOG_WARN("constant-spike: frame={} pass={}x{}/{}x{} vs={:08X} ps={:08X} vertex={} "
+                          "pixel={}",
+                          middle_frame, uint32_t(pass >> 48), uint32_t(pass >> 32) & 0xFFFF,
+                          uint32_t(pass >> 16) & 0xFFFF, uint32_t(pass) & 0xFFFF,
+                          uint32_t(m.vs >> 32), uint32_t(m.ps >> 32), v_spike, p_spike);
+            }
+          }
+          passes_older = std::move(passes_middle);
+          passes_middle = std::move(passes_building);
+          passes_building.clear();
+        }
+        older = std::move(middle);
+        older_frame = middle_frame;
+        middle = std::move(building);
+        middle_frame = submitted_frame;
+        building.clear();
+      }
+    }
     {
       // TEMP: per-frame draw census by render target size (perf investigation).
       static uint64_t last_report = 0;
@@ -6347,6 +6717,54 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
         }
         REXLOG_WARN("gta4-draw-census: commands={} draws={}{}", current_frame_.size(), total,
                     summary);
+        // Diagnostic (gta4_native_debug_draw_dump): full draw list of this frame.
+        const std::string dump_trigger = REXCVAR_GET(gta4_native_debug_draw_dump);
+        std::error_code dump_error;
+        if (!dump_trigger.empty() && std::filesystem::exists(dump_trigger, dump_error) &&
+            std::filesystem::remove(dump_trigger, dump_error)) {
+          uint32_t index = 0;
+          uint32_t command_index = 0;
+          for (const NativeCommand& pending : current_frame_) {
+            const uint32_t position = command_index++;
+            const auto& c = pending.snapshot_render_targets[0];
+            const auto& d = pending.snapshot_depth_stencil;
+            if (pending.type == CommandType::kClear) {
+              ClearCommand clear{};
+              std::memcpy(&clear, pending.bytes.data(), sizeof(clear));
+              REXLOG_WARN(
+                  "gta4-draw-dump: clear cmd={} flags={:08X} rect={},{},{},{} depth={:016X} "
+                  "stencil={} rt={:08X} {}x{} ds={:08X} {}x{}",
+                  position, clear.flags, clear.left, clear.top, clear.right, clear.bottom,
+                  clear.depth_bits, clear.stencil, c.handle, c.width, c.height, d.handle,
+                  d.width, d.height);
+              continue;
+            }
+            if (pending.type != CommandType::kDrawPrimitive &&
+                pending.type != CommandType::kDrawPrimitiveUp &&
+                pending.type != CommandType::kDrawIndexedPrimitive) {
+              REXLOG_WARN("gta4-draw-dump: other cmd={} type={} rt={:08X} ds={:08X}", position,
+                          uint32_t(pending.type), c.handle, d.handle);
+              continue;
+            }
+            const auto* p = pending.pipeline_state.get();
+            const auto* vs = p ? p->vertex_shader_resource : nullptr;
+            const auto* ps = p ? p->pixel_shader_resource : nullptr;
+            const auto& f = pending.fixed_function_state;
+            const auto& t0 = pending.textures[0];
+            REXLOG_WARN(
+                "gta4-draw-dump: i={} cmd={} type={} phase={} rt={:08X} {}x{} vs={:016X} "
+                "ps={:016X} mask={:X} blend={}:{}:{} stencil={} scissor={},{},{},{} tex0={:08X} "
+                "used={:X} z={}:{}:{} st={}:{}:{}:{} ds={:08X} {}x{}",
+                index++, position, uint32_t(pending.type), uint32_t(pending.render_phase),
+                c.handle, c.width, c.height, vs ? vs->hash : 0, ps ? ps->hash : 0,
+                f.color_write_mask, f.blend_enable, f.source_blend, f.destination_blend,
+                f.stencil_enable, f.scissor[0], f.scissor[1], f.scissor[2], f.scissor[3],
+                t0 ? t0->handle : 0, pending.used_texture_mask, f.depth_enable,
+                f.depth_write_enable, f.depth_function, f.stencil_function,
+                f.stencil_reference, f.stencil_mask, f.stencil_write_mask, d.handle, d.width,
+                d.height);
+          }
+        }
       }
     }
 #endif
@@ -17171,8 +17589,13 @@ bool Gta4NativeGraphicsSystem::InitializeNativeRendererObjects() {
   native_pipeline_compiler_->writer = std::make_unique<NativePipelineCompilerState::Writer>(1);
   native_pipeline_compiler_->checkpoint_tick.store(rex::chrono::Clock::QueryHostTickCount());
   native_pipeline_compiler_->compiler = std::make_unique<NativePipelineCompilerState::Compiler>(
-      64, [this] { ScheduleNativePipelineCheckpoint(); });
+      64, [this] { ScheduleNativePipelineCheckpoint(); },
+      REXCVAR_GET(gta4_native_pipeline_compiler_threads));
   LoadNativePipelineRecipes();
+  if (native_descriptor_backend_ == NativeDescriptorBackend::kCached &&
+      REXCVAR_GET(gta4_native_translate_indexed_recipes)) {
+    TranslateIndexedPipelineRecipes();
+  }
   ReplayNativePipelineRecipes();
   return true;
 }
@@ -17359,6 +17782,33 @@ void Gta4NativeGraphicsSystem::LoadNativePipelineRecipes() {
       }
     }
   }
+}
+
+void Gta4NativeGraphicsSystem::TranslateIndexedPipelineRecipes() {
+  // Draw shaders are identical under both descriptor backends (the remap and
+  // texture-index plumbing do not depend on it); only the pipeline layout and
+  // the key's backend bit differ. Recipes learned while the indexed backend was
+  // active therefore describe pipelines the cached backend will need too.
+  if (!native_pipeline_compiler_) {
+    return;
+  }
+  auto& state = *native_pipeline_compiler_;
+  std::vector<NativePipelineCompilerState::Record> twins;
+  {
+    std::lock_guard lock(state.records_mutex);
+    for (const auto& [key, recipe] : state.records) {
+      if (!key.indexed_descriptors) continue;
+      NativePipelineKey cached_key = key;
+      cached_key.indexed_descriptors = false;
+      if (state.records.contains(cached_key)) continue;
+      NativePipelineCompilerState::Record twin{cached_key, recipe};
+      twin.recipe.indexed_descriptors = 0;
+      twins.push_back(twin);
+    }
+  }
+  for (auto& twin : twins) state.replay.push_back(std::move(twin));
+  REXLOG_INFO("gta4-native: prewarming {} indexed-backend pipeline recipes for the cached backend",
+              twins.size());
 }
 
 void Gta4NativeGraphicsSystem::ReplayNativePipelineRecipes() {
@@ -19461,6 +19911,29 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
     }
     return NativePreparedTextureInputsEqual(previous, next);
   };
+  // Cached backend: roots get their descriptor sets only after the walk, so
+  // bindings_prepared is still false here. Roots are recorded as sources only
+  // after their stage loop succeeded (no failed stage), which is the part of
+  // NativePreparedTextureInputsEqual's precondition that matters.
+  const auto cached_inputs_equal = [](const NativeCommand& previous, const NativeCommand& next) {
+    if (previous.failed_texture_mask || !previous.pipeline_state || !next.pipeline_state ||
+        previous.used_texture_mask != next.used_texture_mask) {
+      return false;
+    }
+    if (previous.texture_inputs_signature && next.texture_inputs_signature) {
+      return previous.texture_inputs_signature == next.texture_inputs_signature;
+    }
+    for (size_t stage = 0; stage < previous.textures.size(); ++stage) {
+      if (!(next.used_texture_mask & (uint32_t{1} << stage))) continue;
+      if (previous.pipeline_state->textures[stage] != next.pipeline_state->textures[stage] ||
+          previous.textures[stage] != next.textures[stage] ||
+          std::memcmp(&previous.texture_fetches[stage], &next.texture_fetches[stage],
+                      sizeof(previous.texture_fetches[stage])) != 0) {
+        return false;
+      }
+    }
+    return true;
+  };
   const bool use_prepared_draw_cache = REXCVAR_GET(gta4_native_prepared_binding_cache);
   const auto prepared_draw_slot = [](const NativeCommand& draw) {
     if (draw.texture_inputs_signature) return size_t(draw.texture_inputs_signature >> 60);
@@ -19581,10 +20054,17 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
   const NativeDescriptorBackend descriptor_backend_at_entry = native_descriptor_backend_;
   std::vector<std::pair<NativeCommand*, NativeDrawDescriptorKey>> cached_draws;
   std::vector<NativeCommand*> indexed_draw_commands;
+  // (draw, source root) pairs: the draw takes the root's tuple once the roots
+  // have their descriptor sets.
+  std::vector<std::pair<NativeCommand*, const NativeCommand*>> cached_reuses;
+  const bool reuse_cached_bindings = reuse_prepared_bindings &&
+      native_descriptor_backend_ == NativeDescriptorBackend::kCached &&
+      REXCVAR_GET(gta4_native_cached_binding_reuse);
   if (native_descriptor_backend_ == NativeDescriptorBackend::kIndexed) {
     indexed_draw_commands.reserve(draw_count);
   } else {
     cached_draws.reserve(draw_count);
+    if (reuse_cached_bindings) cached_reuses.reserve(draw_count);
   }
 
   const bool prefetch_commands = REXCVAR_GET(gta4_native_recorder_prefetch);
@@ -19635,6 +20115,22 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (source) {
         CopyNativePreparedTextureBindings(*source, command);
+        AddNativeGpuProfileCounter(performance::Counter::kTextureBindingReuses);
+        previous_prepared_draw = source;
+        continue;
+      }
+    }
+    if (reuse_cached_bindings && !command.temporal_scene_binding && !TvCommandRole(command)) {
+      const NativeCommand* source = nullptr;
+      if (previous_prepared_draw && cached_inputs_equal(*previous_prepared_draw, command)) {
+        source = previous_prepared_draw;
+      } else if (const NativeCommand* cached = use_prepared_draw_cache
+                                                   ? prepared_draw_cache[prepared_slot] : nullptr;
+                 cached && cached != previous_prepared_draw && cached_inputs_equal(*cached, command)) {
+        source = cached;
+      }
+      if (source) {
+        cached_reuses.emplace_back(&command, source);
         AddNativeGpuProfileCounter(performance::Counter::kTextureBindingReuses);
         previous_prepared_draw = source;
         continue;
@@ -20003,11 +20499,17 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       }
       if (NativeBindingFailed(realization)) {
         command.failed_texture_mask |= stage_bit;
+        // A draw that fails every frame logged hundreds of lines per second,
+        // and logd's work came out of the frame budget: keep the first ones
+        // and then one line per thousand failures.
+        static std::atomic<uint64_t> binding_failures{0};
+        const uint64_t failure_count = binding_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (failure_count <= 20 || failure_count % 1000 == 0)
         REXLOG_ERROR(
-            "gta4-native-cause: point=required-binding-failed frame={} cmd={} stage={} "
+            "gta4-native-cause: point=required-binding-failed count={} frame={} cmd={} stage={} "
             "status={} handle={:08X} generation={} requested-mask={:08X} "
             "image-mask={:08X} sampler-mask={:08X}",
-            submitted_frame, command_index, stage, NativeBindingRealizationName(realization),
+            failure_count, submitted_frame, command_index, stage, NativeBindingRealizationName(realization),
             command.pipeline_state ? command.pipeline_state->textures[stage] : 0,
             command.textures[stage] ? command.textures[stage]->generation : 0,
             command.used_texture_mask, command.realized_image_mask, command.realized_sampler_mask);
@@ -20062,7 +20564,12 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
       previous_prepared_draw = &command;
       if (use_prepared_draw_cache) prepared_draw_cache[prepared_slot] = &command;
     } else {
+      descriptor_key.Seal();
       cached_draws.emplace_back(&command, std::move(descriptor_key));
+      if (reuse_cached_bindings && !command.temporal_scene_binding && !TvCommandRole(command)) {
+        previous_prepared_draw = &command;
+        if (use_prepared_draw_cache) prepared_draw_cache[prepared_slot] = &command;
+      }
     }
   }
   if (descriptor_backend_at_entry != native_descriptor_backend_) {
@@ -20236,6 +20743,12 @@ bool Gta4NativeGraphicsSystem::PrepareFrameTextures(VkCommandBuffer command_buff
     command->cached_descriptor_epoch = cached_slot.epoch;
     command->descriptor_copy = active_descriptor_copy_;
     command->bindings_prepared = true;
+  }
+  for (const auto& [command, source] : cached_reuses) {
+    if (!command || !source || !source->bindings_prepared) {
+      return false;
+    }
+    CopyNativePreparedTextureBindings(*source, *command);
   }
   frame_descriptor_unique_draws_ = uint32_t(frame_keys.size());
   return true;
@@ -29634,6 +30147,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   uint32_t offscreen_target_commands = 0;
   uint32_t successful_draws = 0;
   uint32_t failed_draws = 0;
+  uint32_t unrecorded_draws = 0;  // reported with gta4_native_debug_draw_drops
   uint32_t successful_resolves = 0;
   uint32_t failed_resolves = 0;
   uint32_t successful_clears = 0;
@@ -36005,6 +36519,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         ++failed_draws;
       }
+      ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawPrimitive) {
       command_recorded =
           RecordPrimitive(command_buffer, command, target.width, target.height, target, resources);
@@ -36012,6 +36527,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawPrimitiveUp) {
       // Identical consecutive UP draws (GTA IV's water surface is hundreds of
       // tiny patches) become one indexed draw over their concatenated vertices.
@@ -36072,6 +36588,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
     } else if (command.type == CommandType::kDrawIndexedPrimitive) {
       // Consecutive triangle-list draws of one mesh with identical state whose
       // index ranges continue each other are the same work as one draw over
@@ -36161,6 +36678,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       if (collect_frame_diagnostics) {
         command_recorded ? ++successful_draws : ++failed_draws;
       }
+      if (!command_recorded) ++unrecorded_draws;
       if (command_recorded) {
         transition::NoteFirstIndexedDraw(diagnostic_guest_pc, diagnostic_guest_lr, submitted_frame,
                                          diagnostic_draw_id_);
@@ -36994,6 +37512,10 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const uint64_t semantic_hash = semantic_hash_state ? XXH3_64bits_digest(semantic_hash_state) : 0;
   if (semantic_hash_state) {
     XXH3_freeState(semantic_hash_state);
+  }
+  if (unrecorded_draws && REXCVAR_GET(gta4_native_debug_draw_drops)) {
+    REXLOG_WARN("draw-drop: frame={} {} of the title's draws were not recorded", submitted_frame,
+                unrecorded_draws);
   }
   if (trace_stages) {
     REXLOG_WARN(

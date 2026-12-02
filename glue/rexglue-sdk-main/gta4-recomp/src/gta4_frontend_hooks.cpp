@@ -1742,31 +1742,46 @@ void SetConfigPath(std::filesystem::path path) {
   g_config_path = std::move(path);
 }
 
+namespace {
+// Retail tab bar state (sub_8214C8C8 passes it to sub_8214F230): byte 0 is set
+// while the tab bar has focus, the word at +24 is the highlighted tab.
+constexpr uint32_t kTabBarStateAddress = 0x831D5278;
+thread_local bool g_forcing_tab = false;
+thread_local policy::PauseTabDirection g_forced_tab_direction = policy::PauseTabDirection::kNext;
+}  // namespace
+
+policy::ForcedQuery ForcedTabQuery(uint32_t caller, uint32_t event) {
+  return policy::ResolveForcedTabQuery(g_forcing_tab, g_forced_tab_direction, caller, event);
+}
+
 bool SwitchPauseTab(PPCContext& parent, uint8_t* base, policy::PauseTabDirection direction,
                     uint32_t* previous_screen, uint32_t* target_screen) {
   const uint32_t current = REX_LOAD_U32(kCurrentScreenAddress);
-  uint32_t target = 0;
   if (previous_screen) {
     *previous_screen = current;
   }
-  if (!policy::ResolvePauseTab(current, direction, target)) {
+  if (!policy::IsPauseTabScreen(current) || g_forcing_tab) {
     return false;
   }
+  // Run the retail tab bar handler as if left/right had been pressed on the
+  // tab bar. It picks the next tab, moves the header highlight and switches
+  // the screen through sub_82256D08 (hooked above for the Display pages).
+  g_forcing_tab = true;
+  g_forced_tab_direction = direction;
+  InvokeGuest(parent, base, sub_8214F230, kTabBarStateAddress);
+  g_forcing_tab = false;
+  const uint32_t target = REX_LOAD_U32(kCurrentScreenAddress);
   if (target_screen) {
     *target_screen = target;
   }
-  if (policy::ShouldRestorePrimaryBeforeSwitch(g_display_menu.page, target, kDisplayScreen)) {
-    PublishPrimaryPage(base);
-  }
-  InvokeGuest(parent, base, __imp__sub_82256D08, g_last_frontend_channel, target, 0);
   if (rex::input::IsInputTraceEnabled()) {
     REXLOG_INFO(
-        "input-e2e: seq={} stage=pause-tab result=switched direction={} channel={} "
-        "screen={}->{}",
-        rex::input::NextInputTraceSequence(), static_cast<int32_t>(direction),
-        g_last_frontend_channel, current, target);
+        "input-e2e: seq={} stage=pause-tab result={} direction={} screen={}->{} tab-bar={}",
+        rex::input::NextInputTraceSequence(), target != current ? "switched" : "unchanged",
+        static_cast<int32_t>(direction), current, target,
+        REX_LOAD_U32(kTabBarStateAddress + 24));
   }
-  return true;
+  return target != current;
 }
 
 }  // namespace gta4::frontend_menu

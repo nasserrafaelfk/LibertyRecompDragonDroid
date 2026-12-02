@@ -2,47 +2,126 @@
     <img src="docs/android/images/banner_android_v4.png" alt="Liberty Recompiled for Android" width="800"/>
 </p>
 
-# LibertyRecompAndroid
+# LibertyRecompDragonDroid
 
-An Android port of [Liberty Recompiled](https://github.com/OZORDI/LibertyRecomp), the static
-recompilation of the Xbox 360 version of Grand Theft Auto IV. It runs the recompiled game natively
-on arm64 Android phones and handhelds with a Snapdragon (Adreno) GPU, using Vulkan through a bundled
-Mesa Turnip driver. There is no emulator in between.
+A fork of [LibertyRecompAndroid](https://github.com/vaduur/LibertyRecompAndroid), the Android port
+of [Liberty Recompiled](https://github.com/OZORDI/LibertyRecomp), the static recompilation of the
+Xbox 360 version of Grand Theft Auto IV. It runs the recompiled game natively on arm64 Android
+phones and handhelds with a Snapdragon (Adreno) GPU, using Vulkan through a bundled Mesa Turnip
+driver. There is no emulator in between.
+
+This fork is tuned and tested on an **AYN Odin 2** (Snapdragon 8 Gen 2 / Adreno 740), and adds
+moving saves and achievements between the game and an Xbox 360. See
+[What this fork adds](#what-this-fork-adds). Everything else is the upstream port, described below.
 
 <p align="center">
     <img src="docs/android/images/ingame.jpg" alt="GTA IV running on a Retroid Pocket 5" width="800"/>
 </p>
 
-**DISCLAIMER!**
+## What this fork adds
 
-# !!! THIS PROJECT IS ON HIATUS.
+Current version: **0.5.9.4**. Measurements below are from the AYN Odin 2 at the 30 FPS cap,
+unless noted.
 
-## No updates for now. Got no time for it due to IRL stuff. Thanks for checking this out and for testing! From now on please, stick to forks and/or try to fork it yourself, with Claude it's actually quite easy to make this work better. I kinda achieved what I've wanted from this project -- this runs on my device quite OK (like on X360 that it was released for), so I'm stepping down for now. Thanks and bye!
+### Xbox 360 saves and achievements
 
-### - vaduur
+- **Import and export GTA IV saves** between the game and an Xbox 360 profile, from the
+  launcher's **Xbox 360 saves** panel or with a PC tool. The game keeps saves in a different layout
+  under its own player ID, so copying console files by hand never worked.
+- **Send your achievements to the 360 (new in 0.5.9.4).** Import your 360 profile once. After
+  exporting a save, choose **Export achievements too**. Every achievement unlocked in the game that
+  the profile lacks is recorded the way the console records an offline unlock, with the game's
+  unlock time, and the gamerscore totals are updated. Nothing on the profile is ever locked again.
+- Exported saves and profiles still need **Rehash & Resign** in Horizon or Velocity before a
+  stock console accepts them.
+- Imported saves with no display name get one, so the Load Game menu lists them.
 
-This is pure 100% AI slop. I didn't made this by hand at all, it's all thanks to Claude and I, vaduur, take ZERO credit or responsibility of this port being unstable. It will run shitty, that's a guarantee. All I did is spent couple of sleepless night testing and pointing out the issues. Oh, yeah, and spent some pocket change on Claude sub ofc. Please be aware of it and feel free to fork this repo or use it as a reference in your future ReXGlue to Android ports. Thank you and have a nice day.
+See [Moving saves between an Xbox 360 and Android](docs/android/SAVES.md).
 
-Issues are closed while the project is on hiatus.
+### Rendering fixes
 
+- **No more one-frame texture flicker outdoors.** Car paint showing the wrong texture, darker
+  roofs and jackets, minimap tiles and whole frames dropping into shadow came from the indexed
+  (bindless) texture binding. Every Turnip build tried shows it (Mesa 26.0 to 27.0, including the
+  latest community builds). New installs now use the cached binding, which does not.
+- **Pause menu:** LB/RB switch tabs in the retail order (Map, Brief, Stats, Controls, Audio,
+  Display, Game) instead of reaching blank pages. A black shape that could cover the menu text after
+  some play is gone.
+
+### Performance
+
+- **Profile-guided optimization** of both the renderer and the game code, from about an hour of
+  play on the Odin 2 (indoors and driving):
+  - Vulkan recorder thread: 15% less CPU per frame.
+  - Render worker: 12% less.
+  - On top of that, the game's own render thread: 6% less, and its main thread 5–9% less.
+- **Cheaper cached texture binding.** Draws with the same textures as an earlier draw reuse its
+  descriptor set, and each set's key is hashed once instead of about four times. Outdoors, the
+  recorder went from 38–39% to 32–33% of a core, the same cost as the faster but glitchy binding.
+- **Shorter shader-compile stutters.** When a frame needs a pipeline that is not built yet, it is
+  now compiled on the spot instead of waiting behind speculative background compiles, which caused
+  freezes of up to 0.8 s. Two background compiler threads instead of one. Pipelines learned before
+  the binding change are prewarmed too. Compiled pipelines are kept between sessions, so most
+  freezes happen only the first time something is drawn: playing 15 more minutes after a first
+  15-minute session, freezes over 100 ms went from 20 to 2.
+- **No more slowdown after hours of play** on devices whose thermal sensors report nothing, such
+  as the Odin 2. Android's thermal service kept piling up samplers for the game's headroom polling,
+  and after a few hours used more than a CPU core. The game now only polls while the thermal guard
+  is on.
+- Texture-binding errors no longer flood the log every frame, which cost frame time.
+
+### Fixes and tools
+
+- **Imported Vulkan drivers actually load.** A driver package whose library is named
+  `libvulkan_freedreno.so`, like most Turnip zips, was silently replaced by the bundled driver.
+- Opt-in renderer diagnostics for developers, off by default: one-frame draw-drop detection and
+  on-demand draw dumps (`--gta4_native_debug_draw_drops=true`,
+  `--gta4_native_debug_draw_dump=<trigger file>` in `args.txt`).
+
+### Tested on the Odin 2
+
+| What | Result |
+|---|---|
+| Frame rate | Steady 30 FPS at the cap. Uncapped (VSync on), about 46–54 FPS outdoors and close to 60 indoors. |
+| Bottleneck outdoors | GPU and CPU roughly balanced. Night scenes cost about 30% more CPU than daytime. |
+| Shadow size 512 vs 256 | 512 (sharper than the 360) costs about 2.8 ms of GPU time per frame. No FPS difference at the 30 cap. |
+| Turnip tile rendering (GMEM) | Slower than the default system-memory rendering on the Adreno 740 too. |
+| Stock Qualcomm driver (v676.32) | Cannot run the renderer. Use the bundled Turnip. |
+
+---
+
+### Original project notice (vaduur)
+
+The original LibertyRecompAndroid is on hiatus. Its author's notice, kept as written:
+
+> **No updates for now.** Got no time for it due to IRL stuff. Thanks for checking this out and for
+> testing! From now on please, stick to forks and/or try to fork it yourself, with Claude it's
+> actually quite easy to make this work better. I kinda achieved what I've wanted from this
+> project -- this runs on my device quite OK (like on X360 that it was released for), so I'm
+> stepping down for now. Thanks and bye! *- vaduur*
+>
+> This is pure 100% AI slop. I didn't made this by hand at all, it's all thanks to Claude and I,
+> vaduur, take ZERO credit or responsibility of this port being unstable. It will run shitty,
+> that's a guarantee. All I did is spent couple of sleepless night testing and pointing out the
+> issues. Oh, yeah, and spent some pocket change on Claude sub ofc. Please be aware of it and feel
+> free to fork this repo or use it as a reference in your future ReXGlue to Android ports. Thank
+> you and have a nice day.
+
+This fork's work was likewise done with Claude.
 
 > [!CAUTION]
 > This is an experimental, unofficial port of a project that is itself in early development.
-> Expect crashes and rough edges. It has been developed and tested on **one device**, a
-> Retroid Pocket 5 (Snapdragon 865 / Adreno 650).
-
-> [!NOTE]
-> New features land in **[pre-releases](https://github.com/vaduur/LibertyRecompAndroid/releases)**
-> first, while they are being tested. The release marked *Latest* is the stable one. Pre-releases
-> are listed above it and marked *Pre-release*. Feedback on them is welcome in
-> [Issues](https://github.com/vaduur/LibertyRecompAndroid/issues).
+> Expect crashes and rough edges. Upstream was developed and tested on a Retroid Pocket 5
+> (Snapdragon 865 / Adreno 650). This fork is tested on an AYN Odin 2 (Snapdragon 8 Gen 2 /
+> Adreno 740).
 
 **This project does not include any game assets.** You need your own legally obtained copy of the
 Xbox 360 game and its title update. Nothing here helps you get them.
 
 ## Status
 
-On the Retroid Pocket 5 with the default settings:
+For how this fork runs on the AYN Odin 2, see [Tested on the Odin 2](#tested-on-the-odin-2).
+Upstream's status on the Retroid Pocket 5 with the default settings:
 
 - The game installs, boots and plays: the intro, the early story missions, free roam and driving
   have been played. Saves persist across launches.
@@ -169,7 +248,7 @@ console and disc.
 
 ## Quick start
 
-1. Install `LibertyRecompAndroid-*.apk` from the [Releases](../../releases) page and open it. The
+1. Install the APK from the [Releases](../../releases) page and open it. The
    app opens on a launcher with the game status, the installer, the Vulkan driver choice and
    **Play** (see [INSTALL.md](docs/android/INSTALL.md#2-open-the-app-the-launcher)).
 2. In the **Game** panel (0.5.7 and newer), choose your disc image (`*.iso`) and the Title Update 8
@@ -195,6 +274,7 @@ The full walkthrough, including the `install/` folder and older versions, is in
 | [Installation and first launch](docs/android/INSTALL.md) | Installing the APK, copying the game files, the first-run installer, upgrading |
 | [Advanced configuration](docs/android/ADVANCED.md) | `args.txt` settings, live tuning, driver selection, logs, performance presets |
 | [What was done for Android](docs/android/PORTING.md) | Technical write-up of the port: build, platform layer, driver, renderer and stability work |
+| [Xbox 360 saves and achievements](docs/android/SAVES.md) | Moving saves both ways, sending achievements to a 360 profile, re-signing (this fork) |
 | [Building from source](docs/android/BUILDING.md) | Building the APK yourself |
 | [Upstream README](README_UPSTREAM.md) | The original Liberty Recompiled README (desktop builds, mods, online) |
 
@@ -202,8 +282,9 @@ The full walkthrough, including the `install/` folder and older versions, is in
 
 - [Liberty Recompiled](https://github.com/OZORDI/LibertyRecomp) by OZORDI and contributors, and the
   [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) it is built on. Almost all of the hard work
-  of recompiling GTA IV is theirs. This fork adds the Android platform layer and the Android
-  performance work.
+  of recompiling GTA IV is theirs.
+- [LibertyRecompAndroid](https://github.com/vaduur/LibertyRecompAndroid) by vaduur: the Android
+  platform layer and the Android performance work that this fork builds on.
 - [Mesa Turnip](https://docs.mesa3d.org/drivers/freedreno.html), the open-source Adreno Vulkan driver.
   The bundled build is StevenMXZ's Turnip 26.3.0-R6.
 - [libadrenotools](https://github.com/bylaws/libadrenotools) by bylaws, which loads a custom driver
