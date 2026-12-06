@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -206,6 +207,10 @@ enum class TextId : uint8_t {
   kUltraPerformance,
   kFsr3FrameGeneration,
   kDlssFrameGeneration,
+  kGraphicsPresetLabel,
+  kCustom,
+  kPerformancePreset,
+  kQualityPreset,
   kCount,
 };
 
@@ -224,6 +229,7 @@ enum class SettingBinding : uint8_t {
   kDrawDistanceSlider,
   kTouchLayoutEditor,
   kSonyFeatures,
+  kGraphicsPreset,
 };
 
 struct Setting {
@@ -403,7 +409,34 @@ constexpr std::array kShadowChoices = {
     Choice{"512", TextId::kHigh},
     Choice{"1024", TextId::kUltra},
 };
+// One row that sets every setting below. It shows Custom whenever the current
+// settings match neither preset, so changing any single row flips it to Custom
+// without a stored preset value. Frame limit, draw distance, Modern shaders and
+// motion blur change at once; upscaling, anti-aliasing and shadows on restart.
+constexpr std::array kGraphicsPresetChoices = {
+    Choice{"custom", TextId::kCustom},
+    Choice{"performance", TextId::kPerformancePreset},
+    Choice{"quality", TextId::kQualityPreset},
+};
+struct GraphicsPreset {
+  std::string_view name;
+  std::string_view frame_limit;
+  double draw_distance;
+  std::string_view modern_shaders;
+  std::string_view motion_blur;
+  std::string_view upscaler;
+  std::string_view fsr_quality;
+  std::string_view anti_aliasing;
+  std::string_view shadow_size;
+};
+constexpr std::array kGraphicsPresets = {
+    GraphicsPreset{"performance", "60", 0.6, "false", "false", "fsr1", "balanced", "off", "256"},
+    GraphicsPreset{"quality", "30", 1.0, "true", "true", "fsr1", "balanced", "msaa2x", "512"},
+};
+
 constexpr std::array kSettings = {
+    Setting{"LR_PRESET", TextId::kGraphicsPresetLabel, "", kGraphicsPresetChoices.data(),
+            kGraphicsPresetChoices.size(), false, SettingBinding::kGraphicsPreset},
     Setting{"LR_RENDERER", TextId::kRendererLabel, "gpu_plugin", kRendererChoices.data(),
             kRendererChoices.size(), true},
     Setting{"LR_FULLSCR", TextId::kFullscreenLabel, "fullscreen", kDisplayModeChoices.data(),
@@ -598,6 +631,10 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "Ultra Performance",
     "FSR 2x",
     "DLSS 2x",
+    "Graphics Preset (Restart)",
+    "Custom",
+    "Performance 60 FPS",
+    "Quality 30 FPS",
 };
 
 struct NativePageState {
@@ -1127,8 +1164,26 @@ bool SettingAvailable(const Setting& setting, uint32_t capabilities) {
   return true;
 }
 
+bool MatchesGraphicsPreset(const GraphicsPreset& preset) {
+  return rex::cvar::GetFlagByName("gta4_frame_limit") == preset.frame_limit &&
+         std::abs(rex::cvar::Query<double>("gta4_draw_distance_scale") - preset.draw_distance) <
+             0.01 &&
+         rex::cvar::GetFlagByName("gta4_modern_shaders") == preset.modern_shaders &&
+         rex::cvar::GetFlagByName("gta4_motion_blur") == preset.motion_blur &&
+         rex::cvar::GetFlagByName("gta4_native_upscaler") == preset.upscaler &&
+         rex::cvar::GetFlagByName("gta4_fsr1_quality") == preset.fsr_quality &&
+         rex::graphics::gta4_native::GetConfiguredAntiAliasingModeName() ==
+             preset.anti_aliasing &&
+         rex::cvar::GetFlagByName("gta4_shadow_map_base_size") == preset.shadow_size;
+}
+
 std::string CurrentSettingValue(const Setting& source) {
   const Setting setting = ResolveSetting(source);
+  if (setting.binding == SettingBinding::kGraphicsPreset) {
+    for (const GraphicsPreset& preset : kGraphicsPresets)
+      if (MatchesGraphicsPreset(preset)) return std::string(preset.name);
+    return "custom";
+  }
   if (setting.binding == SettingBinding::kAntiAliasing) {
     return std::string(
         rex::graphics::gta4_native::GetConfiguredAntiAliasingModeName());
@@ -1569,9 +1624,61 @@ void SwitchDisplayPage(PPCContext& ctx, uint8_t* base, gta4::frontend_menu::poli
               selected_row);
 }
 
+// Returns whether part of the preset only takes effect after a restart.
+bool ApplyGraphicsPreset(const GraphicsPreset& preset) {
+  bool restart = false;
+  auto set = [&](std::string_view cvar, std::string_view value, bool needs_restart) {
+    if (rex::cvar::GetFlagByName(cvar) == value) return;
+    if (!rex::cvar::SetFlagByName(cvar, value)) {
+      REXLOG_ERROR("GTA IV graphics preset {}: rejected {}={}", preset.name, cvar, value);
+      return;
+    }
+    restart |= needs_restart;
+  };
+  set("gta4_frame_limit", preset.frame_limit, false);
+  if (std::abs(rex::cvar::Query<double>("gta4_draw_distance_scale") - preset.draw_distance) >=
+      0.01)
+    rex::cvar::SetFlagByName("gta4_draw_distance_scale", std::to_string(preset.draw_distance));
+  set("gta4_modern_shaders", preset.modern_shaders, false);
+  set("gta4_motion_blur", preset.motion_blur, false);
+  set("gta4_native_upscaler", preset.upscaler, true);
+  set("gta4_fsr1_quality", preset.fsr_quality, true);
+  set("gta4_shadow_map_base_size", preset.shadow_size, true);
+  if (rex::graphics::gta4_native::GetConfiguredAntiAliasingModeName() != preset.anti_aliasing) {
+    using rex::graphics::gta4_native::AntiAliasingApplyResult;
+    const auto result =
+        rex::graphics::gta4_native::SetConfiguredAntiAliasingMode(preset.anti_aliasing);
+    if (result == AntiAliasingApplyResult::kRejected)
+      REXLOG_ERROR("GTA IV graphics preset {}: rejected anti-aliasing={}", preset.name,
+                   preset.anti_aliasing);
+    restart |= result == AntiAliasingApplyResult::kRestartRequired;
+  }
+  return restart;
+}
+
 void ChangeSetting(const Setting& source, int32_t delta) {
   const Setting setting = ResolveSetting(source);
   if (delta == 0 || setting.binding == SettingBinding::kTouchLayoutEditor) {
+    return;
+  }
+  if (setting.binding == SettingBinding::kGraphicsPreset) {
+    // Step between the presets only; Custom is a result, not a choice.
+    const std::string current = CurrentSettingValue(setting);
+    std::size_t index = kGraphicsPresets.size();
+    for (std::size_t i = 0; i < kGraphicsPresets.size(); ++i)
+      if (kGraphicsPresets[i].name == current) index = i;
+    if (index == kGraphicsPresets.size())
+      index = delta > 0 ? 0 : kGraphicsPresets.size() - 1;
+    else
+      index = (index + kGraphicsPresets.size() + (delta > 0 ? 1 : -1)) % kGraphicsPresets.size();
+    const GraphicsPreset& preset = kGraphicsPresets[index];
+    const bool restart = ApplyGraphicsPreset(preset);
+    g_display_menu.rebuild_pending = true;
+    REXLOG_INFO(
+        "GTA4MenuTrace seq={} point=setting-change key='{}' old='{}' new='{}' observed='{}' "
+        "direction={} apply={}",
+        ++g_menu_trace_sequence, setting.key, current, preset.name,
+        CurrentSettingValue(setting), delta, restart ? "restart" : "live");
     return;
   }
   if (setting.binding == SettingBinding::kDrawDistanceSlider) {
