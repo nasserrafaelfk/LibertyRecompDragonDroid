@@ -132,7 +132,14 @@ constexpr bool IsModernShader(ModernShaderFamily family) {
 struct ModernShaderSettings {
   bool enabled = false;
   bool disable_tlad_grain = false;
-  constexpr uint32_t key() const { return uint32_t(enabled) | (uint32_t(disable_tlad_grain) << 1); }
+  // Diagnostic (gta4_modern_debug_veto): bit (1 << family) vetoes that family's
+  // replacement; kVetoToneLut and kVetoDofChain veto pieces of the composite.
+  uint32_t debug_veto = 0;
+  static constexpr uint32_t kVetoToneLut = 1u << 16;
+  static constexpr uint32_t kVetoDofChain = 1u << 17;
+  constexpr uint32_t key() const {
+    return uint32_t(enabled) | (uint32_t(disable_tlad_grain) << 1) | (debug_veto << 2);
+  }
   constexpr bool operator==(const ModernShaderSettings&) const = default;
 };
 constexpr bool AllowModernShader(uint64_t hash, ModernShaderSettings settings) {
@@ -147,6 +154,8 @@ constexpr bool AllowModernShader(uint64_t hash, ModernShaderSettings settings) {
   // This is an independent renderer-side veto. The guest pass-selection hook
   // also selects the grain-free pass and its matching sampler layout.
   if (family == ModernShaderFamily::kTladGrain && settings.disable_tlad_grain)
+    return false;
+  if (settings.debug_veto & (1u << uint32_t(family)))
     return false;
   return settings.enabled;
 }

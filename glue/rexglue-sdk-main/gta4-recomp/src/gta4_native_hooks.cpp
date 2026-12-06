@@ -3555,12 +3555,23 @@ EnvironmentalDataV2 CaptureEnvironmentalData(uint8_t* base, uint32_t postfx) {
 }
 
 void SubmitEnvironmentalData(uint8_t* base, uint32_t device, uint32_t postfx) {
+  // Diagnostic (gta4_trace_environment): one line per ~300 calls per source.
+  static std::atomic<uint64_t> calls{0}, no_device{0};
+  const bool trace = rex::cvar::Query<bool>("gta4_trace_environment");
   if (!device) {
+    const uint64_t n = ++no_device;
+    if (trace && (n % 300) == 1) {
+      REXLOG_WARN("gta4-env-trace: hook skipped (no device) count={} postfx={:08X}", n, postfx);
+    }
     return;
   }
   UpdateEnvironmentalDataCommand command{};
   command.device = device;
   command.data = CaptureEnvironmentalData(base, postfx);
+  if (const uint64_t n = ++calls; trace && (n % 300) == 1) {
+    REXLOG_WARN("gta4-env-trace: hook send count={} device={:08X} postfx={:08X} seq={} valid={:016X}",
+                n, device, postfx, command.data.source_sequence, command.data.valid_fields);
+  }
   if (!SubmitNativeCommand(command)) {
     static std::atomic<uint64_t> rejection_count{0};
     const uint64_t count = NextNativeHookDiagnosticCall(rejection_count);
@@ -3719,6 +3730,8 @@ struct NativeResourceLockState {
   uint32_t minimum_offset = UINT32_MAX;
   uint32_t maximum_end = 0;
   uint32_t lock_caller = 0;
+  uint32_t base_pointer = 0;
+  bool mixed_base = false;
   bool guest_write = false;
 };
 
@@ -3757,6 +3770,11 @@ void RecordNativeResourceLock(uint32_t resource, uint32_t base_pointer, uint32_t
   state.flags |= flags;
   if (!state.lock_caller) {
     state.lock_caller = caller;
+  }
+  if (!state.base_pointer) {
+    state.base_pointer = base_pointer;
+  } else if (state.base_pointer != base_pointer) {
+    state.mixed_base = true;
   }
   if (!(flags & 1u)) {
     const uint32_t offset = pointer - base_pointer;
@@ -5661,6 +5679,7 @@ extern "C" void sub_82A4A600(PPCContext& ctx, uint8_t* base) {
                                : 0;
     command.lock_caller = lock_state.lock_caller;
     command.unlock_caller = ctx.lr;
+    command.range_base = lock_state.mixed_base ? 0 : lock_state.base_pointer;
     SubmitNativeCommand(command);
   }
 }

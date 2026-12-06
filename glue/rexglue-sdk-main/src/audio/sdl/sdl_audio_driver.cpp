@@ -31,6 +31,12 @@ REXCVAR_DEFINE_BOOL(audio_low_latency, false, "Audio",
                     "2 ms bursts, so any scheduling hiccup becomes a gap; the normal mode buffers "
                     "tens of milliseconds")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(audio_paced_release, REX_PLATFORM_ANDROID, "Audio",
+                    "Let the title render one audio block per block duration on a steady clock, "
+                    "instead of whenever the device callback consumes one. Android consumes in "
+                    "~40 ms bursts, which made audio-timed cutscene animation step")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DECLARE(int32_t, audio_maxqframes);
 
 namespace rex::audio::sdl {
 
@@ -164,7 +170,51 @@ bool SDLAudioDriver::Initialize() {
     return true;
   }
 
+  if (REXCVAR_GET(audio_paced_release)) {
+    paced_ = true;
+    pacer_stop_ = false;
+    pacer_ = std::thread([this] { PacerMain(); });
+    REXAPU_INFO("audio: paced release on, one block per {} us",
+                uint32_t{silent_frame_duration_microseconds_});
+  }
   return true;
+}
+
+void SDLAudioDriver::PacerMain() {
+  rex::thread::set_current_thread_name("AudioPacer");
+  // Keep the queue a few blocks below the guest's credit limit: the same
+  // latency as before, with room to absorb the device's bursts.
+  const int limit = std::clamp(REXCVAR_GET(audio_maxqframes), 1, 64);
+  const int target = std::max(2, limit - 4);
+  const uint32_t period_us = silent_frame_duration_microseconds_;
+  const auto period = std::chrono::microseconds(period_us);
+  auto next = std::chrono::steady_clock::now();
+  while (!pacer_stop_.load(std::memory_order_acquire)) {
+    next += period;
+    std::this_thread::sleep_until(next);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - next > std::chrono::milliseconds(50)) next = now;  // woke late: no burst catch-up
+    if (pacer_paused_.load(std::memory_order_acquire)) continue;
+    size_t level;
+    {
+      std::unique_lock<std::mutex> guard(frames_mutex_);
+      level = frames_queued_.size();
+    }
+    const int deficit = target - int(level) - pacer_pending_.load(std::memory_order_acquire);
+    // One block per block duration; two while refilling after a flush or an
+    // underrun, so the queue recovers in well under a second.
+    const int grant = deficit <= 0 ? 0 : (deficit > 8 ? 2 : 1);
+    for (int i = 0; i < grant; ++i) {
+      if (!semaphore_->Release(1, nullptr)) break;  // credit limit reached
+      pacer_pending_.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+}
+
+void SDLAudioDriver::StopPacer() {
+  if (!pacer_.joinable()) return;
+  pacer_stop_.store(true, std::memory_order_release);
+  pacer_.join();
 }
 
 void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
@@ -173,6 +223,13 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     const bool released = semaphore_->Release(1, nullptr);
     assert_true(released);
     return;
+  }
+  if (paced_) {
+    // Credits from Resume() are not counted as pending; never go below zero.
+    int pending = pacer_pending_.load(std::memory_order_acquire);
+    while (pending > 0 &&
+           !pacer_pending_.compare_exchange_weak(pending, pending - 1, std::memory_order_acq_rel)) {
+    }
   }
 
   const auto input_frame = memory_->TranslateVirtual<float*>(frame_ptr);
@@ -204,6 +261,8 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
 }
 
 void SDLAudioDriver::Pause() {
+  pacer_paused_.store(true, std::memory_order_release);
+  pacer_pending_.store(0, std::memory_order_release);
   if (!sdl_stream_) {
     FlushQueuedFrames();
     return;
@@ -218,6 +277,7 @@ void SDLAudioDriver::Resume() {
   if (sdl_stream_ && !SDL_ResumeAudioStreamDevice(sdl_stream_)) {
     REXAPU_WARN("SDL_ResumeAudioStreamDevice() failed: {}", SDL_GetError());
   }
+  pacer_paused_.store(false, std::memory_order_release);
 }
 
 void SDLAudioDriver::Flush() {
@@ -245,6 +305,8 @@ void SDLAudioDriver::FlushQueuedFrames() {
 }
 
 void SDLAudioDriver::Shutdown() {
+  StopPacer();
+  paced_ = false;
   silent_fallback_ = false;
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
@@ -340,8 +402,10 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       driver->frames_unused_.push(buffer);
 
-      auto ret = driver->semaphore_->Release(1, nullptr);
-      assert_true(ret);
+      if (!driver->paced_) {
+        auto ret = driver->semaphore_->Release(1, nullptr);
+        assert_true(ret);
+      }
       additional_amount -= len;
     }
   }
