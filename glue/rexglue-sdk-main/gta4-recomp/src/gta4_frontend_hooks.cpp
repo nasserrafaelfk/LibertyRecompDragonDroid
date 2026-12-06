@@ -211,6 +211,9 @@ enum class TextId : uint8_t {
   kCustom,
   kPerformancePreset,
   kQualityPreset,
+  kSavedLabel,
+  kSavedRestartLabel,
+  kSaveFailedLabel,
   kCount,
 };
 
@@ -635,6 +638,9 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "Custom",
     "Performance 60 FPS",
     "Quality 30 FPS",
+    "Saved",
+    "Saved - Restart to Apply",
+    "Save Failed - Try Again",
 };
 
 struct NativePageState {
@@ -662,6 +668,10 @@ struct DisplayMenuState {
   std::vector<NativePageState> native_pages;
   std::array<uint32_t, static_cast<size_t>(TextId::kCount)> text_addresses{};
   bool rebuild_pending = false;
+  // What the Save row reports. Any setting change returns it to plain Save.
+  enum class SaveState { kUnsaved, kSaved, kFailed } save_state = SaveState::kUnsaved;
+  // A setting that only applies on the next launch changed during this run.
+  bool restart_pending = false;
 };
 
 DisplayMenuState g_display_menu;
@@ -1085,7 +1095,18 @@ bool FindOwnedLabelText(uint8_t* base, uint32_t key_address, TextId& text) {
     return true;
   }
   if (GuestStringEquals(base, key_address, kSaveKey, kOptionLabelCapacity)) {
-    text = TextId::kSaveLabel;
+    using SaveState = DisplayMenuState::SaveState;
+    switch (g_display_menu.save_state) {
+      case SaveState::kSaved:
+        text = g_display_menu.restart_pending ? TextId::kSavedRestartLabel : TextId::kSavedLabel;
+        break;
+      case SaveState::kFailed:
+        text = TextId::kSaveFailedLabel;
+        break;
+      case SaveState::kUnsaved:
+        text = TextId::kSaveLabel;
+        break;
+    }
     return true;
   }
   if (GuestStringEquals(base, key_address, kBackKey, kOptionLabelCapacity)) {
@@ -1656,6 +1677,12 @@ bool ApplyGraphicsPreset(const GraphicsPreset& preset) {
   return restart;
 }
 
+void MarkSettingChanged(bool restart_required) {
+  g_display_menu.rebuild_pending = true;
+  g_display_menu.save_state = DisplayMenuState::SaveState::kUnsaved;
+  g_display_menu.restart_pending |= restart_required;
+}
+
 void ChangeSetting(const Setting& source, int32_t delta) {
   const Setting setting = ResolveSetting(source);
   if (delta == 0 || setting.binding == SettingBinding::kTouchLayoutEditor) {
@@ -1673,7 +1700,7 @@ void ChangeSetting(const Setting& source, int32_t delta) {
       index = (index + kGraphicsPresets.size() + (delta > 0 ? 1 : -1)) % kGraphicsPresets.size();
     const GraphicsPreset& preset = kGraphicsPresets[index];
     const bool restart = ApplyGraphicsPreset(preset);
-    g_display_menu.rebuild_pending = true;
+    MarkSettingChanged(restart);
     REXLOG_INFO(
         "GTA4MenuTrace seq={} point=setting-change key='{}' old='{}' new='{}' observed='{}' "
         "direction={} apply={}",
@@ -1691,7 +1718,7 @@ void ChangeSetting(const Setting& source, int32_t delta) {
       REXLOG_ERROR("GTA IV Advanced Graphics: rejected {}={}", setting.cvar, requested);
       return;
     }
-    g_display_menu.rebuild_pending = true;
+    MarkSettingChanged(false);
     REXLOG_INFO(
         "GTA4MenuTrace seq={} point=setting-change key='{}' cvar={} old={} new={} "
         "direction={} apply=live",
@@ -1801,7 +1828,7 @@ void ChangeSetting(const Setting& source, int32_t delta) {
         applied_value);
     return;
   }
-  g_display_menu.rebuild_pending = true;
+  MarkSettingChanged(restart_required);
   REXLOG_INFO(
       "GTA4MenuTrace seq={} point=setting-change key='{}' cvar={} old='{}' new='{}' "
       "direction={} apply={}",
@@ -1809,24 +1836,25 @@ void ChangeSetting(const Setting& source, int32_t delta) {
       restart_required ? "restart" : "live");
 }
 
-void SaveGraphicsSettings() {
+bool SaveGraphicsSettings() {
   if (g_config_path.empty()) {
     REXLOG_ERROR("GTA IV Display extension: native config path is unavailable");
-    return;
+    return false;
   }
   std::error_code error;
   std::filesystem::create_directories(g_config_path.parent_path(), error);
   if (error) {
     REXLOG_ERROR("GTA IV Display extension: failed to create config directory: {}",
                  error.message());
-    return;
+    return false;
   }
   if (!rex::cvar::SaveConfig(g_config_path)) {
     REXLOG_ERROR("GTA IV Display extension: graphics settings were not saved to {}",
                  g_config_path.string());
-    return;
+    return false;
   }
   REXLOG_INFO("GTA IV Display extension: saved graphics settings to {}", g_config_path.string());
+  return true;
 }
 
 class ScopedAdjustment final {
@@ -2348,7 +2376,11 @@ extern "C" void sub_82258388(PPCContext& ctx, uint8_t* base) {
       REXLOG_INFO("GTA4MenuTrace seq={} point=activate action=save channel={} row={}",
                   ++g_menu_trace_sequence, frontend_channel, selected_row);
     }
-    SaveGraphicsSettings();
+    // Stay on the page and report the result on the Save row itself. It keeps
+    // reading Saved (and any pending restart) until a setting changes.
+    g_display_menu.save_state = SaveGraphicsSettings() ? DisplayMenuState::SaveState::kSaved
+                                                       : DisplayMenuState::SaveState::kFailed;
+    InvokeGuest(ctx, base, sub_82255D00, frontend_channel);
     ctx.r3.u64 = 1;
     return;
   }
