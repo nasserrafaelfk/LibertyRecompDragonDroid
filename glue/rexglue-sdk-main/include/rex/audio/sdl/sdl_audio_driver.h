@@ -11,9 +11,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 #include <queue>
 #include <stack>
+#include <thread>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -38,8 +40,20 @@ class SDLAudioDriver : public AudioDriver {
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
   void FlushQueuedFrames();
+  void PacerMain();
+  void StopPacer();
 
   rex::thread::Semaphore* semaphore_ = nullptr;
+
+  // Paced release: the guest gets one block of credit per block duration from
+  // pacer_, not one per block the device callback happens to consume. Android
+  // drains the queue in ~40 ms bursts, and titles that time animation by the
+  // audio clock (cutscenes) then advanced in 40 ms steps.
+  bool paced_ = false;
+  std::thread pacer_;
+  std::atomic<bool> pacer_stop_{false};
+  std::atomic<bool> pacer_paused_{false};
+  std::atomic<int> pacer_pending_{0};  // credits granted by pacer_, not yet submitted
 
   SDL_AudioStream* sdl_stream_ = nullptr;
   bool sdl_initialized_ = false;
