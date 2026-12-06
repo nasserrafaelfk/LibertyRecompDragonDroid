@@ -172,6 +172,9 @@ struct ResourceUnlockCommand {
   uint32_t range_length = 0;
   uint32_t lock_caller = 0;
   uint32_t unlock_caller = 0;
+  // Guest address range_offset is relative to (the locked base pointer); 0
+  // when unknown or when nested locks used different bases.
+  uint32_t range_base = 0;
 };
 
 enum class VirtualResourceKind : uint32_t {

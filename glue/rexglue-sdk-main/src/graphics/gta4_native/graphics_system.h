@@ -2203,6 +2203,9 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   NativeLightingLineageLedger semantic_light_setup_lineage_;
   std::unordered_map<uint32_t, EnvironmentalDataV2> environmental_data_by_device_;
   std::unordered_map<uint32_t, uint64_t> environmental_data_hash_by_device_;
+  // Device of the most recent snapshot, for draws whose device has none.
+  uint32_t latest_environmental_device_ = 0;
+  uint32_t ResolveEnvironmentalDevice(uint32_t device) const;
   std::unordered_map<uint32_t, NativeDeviceConstantState> device_constant_states_;
   std::vector<uint8_t> shader_cache_data_;
   std::vector<std::unique_ptr<NativeShader>> shader_resources_;
@@ -2214,7 +2217,15 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   std::unordered_map<uint32_t, std::shared_ptr<NativeVertexDeclaration>> vertex_declarations_;
   std::mutex buffer_resource_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const NativeBufferResource>> buffer_resources_;
-  std::unordered_set<uint32_t> dirty_buffer_handles_;
+  // Guest bytes written since a buffer's capture, merged over unlocks: the
+  // capture only needs to re-check these against its copy. whole when any
+  // unlock did not say which bytes it covered.
+  struct DirtyBufferRange {
+    uint32_t begin = 0;
+    uint32_t end = 0;
+    bool whole = true;
+  };
+  std::unordered_map<uint32_t, DirtyBufferRange> dirty_buffer_handles_;
   uint64_t next_buffer_generation_ = 1;
   std::mutex texture_resource_mutex_;
   std::unordered_map<uint32_t, std::shared_ptr<const NativeTextureResource>> texture_resources_;

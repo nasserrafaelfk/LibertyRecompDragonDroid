@@ -293,6 +293,20 @@ REXCVAR_DEFINE_BOOL(gta4_native_buffer_validation_per_frame, true, "GTA IV/Graph
 REXCVAR_DEFINE_BOOL(gta4_native_assembly_constant_bound, true, "GTA IV/Graphics/Native Renderer",
                     "Size the frame's constant arena from counts kept while the worker assembles "
                     "the frame, instead of walking every command before recording");
+REXCVAR_DEFINE_BOOL(gta4_dof_title_half_scene, false, "GTA IV/Graphics/Native Renderer",
+                    "Modern depth of field blurs the title's half-size postfx texture instead "
+                    "of the renderer's full scene snapshot")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gta4_environment_device_fallback, true, "GTA IV/Graphics/Native Renderer",
+                    "Give draws the latest environmental snapshot when none was sent under "
+                    "their device (the title hooks report a different device pointer)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(gta4_trace_environment, false, "GTA IV/Diagnostics",
+                    "Log environmental-data snapshots sent by the title and looked up by "
+                    "composite draws (rate-limited)");
+REXCVAR_DEFINE_BOOL(gta4_native_buffer_dirty_ranges, true, "GTA IV/Graphics/Native Renderer",
+                    "After the title unlocks a vertex/index buffer, re-check only the bytes it "
+                    "said it wrote against the capture, not the whole buffer");
 REXCVAR_DEFINE_UINT32(gta4_native_pipeline_compiler_threads, 2, "GTA IV/Graphics/Native Renderer",
                       "Background pipeline compiler threads (prewarm and speculative compiles). "
                       "A pipeline a frame needs is compiled on the spot unless one of these is "
@@ -4602,7 +4616,24 @@ bool Gta4NativeGraphicsSystem::ValidateAndCopyCommand(const void* command, size_
     }
     if (decision == ResourceUnlockDecision::kDirtyGuestResource) {
       std::lock_guard buffer_lock(buffer_resource_mutex_);
-      dirty_buffer_handles_.insert(unlock.resource);
+      DirtyBufferRange written;
+      const uint64_t written_end = uint64_t(unlock.range_base) + unlock.range_offset +
+                                   unlock.range_length;
+      if (unlock.range_base && unlock.range_length && written_end <= UINT32_MAX &&
+          REXCVAR_GET(gta4_native_buffer_dirty_ranges)) {
+        written.begin = unlock.range_base + unlock.range_offset;
+        written.end = uint32_t(written_end);
+        written.whole = false;
+      }
+      auto [dirty, inserted] = dirty_buffer_handles_.try_emplace(unlock.resource, written);
+      if (!inserted && !dirty->second.whole) {
+        if (written.whole) {
+          dirty->second.whole = true;
+        } else {
+          dirty->second.begin = std::min(dirty->second.begin, written.begin);
+          dirty->second.end = std::max(dirty->second.end, written.end);
+        }
+      }
       ForgetBufferCapture(unlock.resource);
     }
     REXLOG_INFO(
@@ -5344,6 +5375,10 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
   }
   std::shared_ptr<const NativeBufferResource> matching_cache_entry;
   bool can_reuse_clean_capture = false;
+  // Bytes of the payload that can differ from the capture, when the guest
+  // said which ones it wrote: [compare_offset, compare_offset + compare_size).
+  size_t compare_offset = 0;
+  size_t compare_size = data_size;
   {
     std::lock_guard lock(buffer_resource_mutex_);
     const auto existing = buffer_resources_.find(handle);
@@ -5354,10 +5389,23 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
     if (metadata_matches) {
       matching_cache_entry = existing->second;
     }
+    const auto dirty = dirty_buffer_handles_.find(handle);
     can_reuse_clean_capture =
-        CanReuseNativeBufferCapture(cache_present, dirty_buffer_handles_.contains(handle),
+        CanReuseNativeBufferCapture(cache_present, dirty != dirty_buffer_handles_.end(),
                                      metadata_matches) &&
         !metadata->guest_locked && !buffer_fast_path_disabled_.load(std::memory_order_relaxed);
+    // A large buffer the title rewrites a small part of every frame was
+    // compared in full on each use after the unlock (a quarter of the
+    // title's render thread in a mission). Unlocks carry the written range;
+    // narrow to it only when it lies inside this capture and nothing else
+    // asks for full validation (still locked, or the session fallback).
+    if (dirty != dirty_buffer_handles_.end() && !dirty->second.whole && metadata_matches &&
+        !metadata->guest_locked && !buffer_fast_path_disabled_.load(std::memory_order_relaxed) &&
+        dirty->second.begin >= data_address && dirty->second.end > dirty->second.begin &&
+        uint64_t(dirty->second.end) <= uint64_t(data_address) + data_size) {
+      compare_offset = dirty->second.begin - data_address;
+      compare_size = dirty->second.end - dirty->second.begin;
+    }
   }
 
   const uint8_t* data = memory_->TranslateVirtual<const uint8_t*>(data_address);
@@ -5369,7 +5417,9 @@ Gta4NativeGraphicsSystem::CaptureBufferResource(uint32_t handle) {
   // temporary payload and hashing it; unchanged bytes need neither operation.
   // Keep this separate from the sampled clean path and its mismatch safeguard.
   if (!can_reuse_clean_capture && matching_cache_entry &&
-      NativeBufferShadowPayloadMatches(data, matching_cache_entry->payload.data(), data_size)) {
+      NativeBufferShadowPayloadMatches(data + compare_offset,
+                                       matching_cache_entry->payload.data() + compare_offset,
+                                       compare_size)) {
     std::lock_guard lock(buffer_resource_mutex_);
     const auto existing = buffer_resources_.find(handle);
     if (existing != buffer_resources_.end() && existing->second == matching_cache_entry) {
@@ -7187,6 +7237,15 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
         environmental_data_by_device_[update.device] = update.data;
         environmental_data_hash_by_device_[update.device] =
             XXH3_64bits(&update.data, sizeof(update.data));
+        latest_environmental_device_ = update.device;
+        if (REXCVAR_GET(gta4_trace_environment)) {
+          static uint64_t received = 0;
+          if ((++received % 300) == 1) {
+            REXLOG_WARN("gta4-env-trace: worker received count={} device={:08X} seq={} valid={:016X} devices={}",
+                        received, update.device, update.data.source_sequence,
+                        update.data.valid_fields, environmental_data_by_device_.size());
+          }
+        }
         break;
       }
       case CommandType::kTemporalUpdate:
@@ -7371,11 +7430,12 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
               command.present_source ? command.present_source->handle : 0,
               command.present_source ? command.present_source->generation : 0);
         }
-        const auto environmental = environmental_data_by_device_.find(present.device);
+        const uint32_t environmental_device = ResolveEnvironmentalDevice(present.device);
+        const auto environmental = environmental_data_by_device_.find(environmental_device);
         if (environmental != environmental_data_by_device_.end()) {
           command.environmental_data =
               std::make_shared<const EnvironmentalDataV2>(environmental->second);
-          command.environmental_data_hash = environmental_data_hash_by_device_[present.device];
+          command.environmental_data_hash = environmental_data_hash_by_device_[environmental_device];
         }
         if (CachedDiagnosticsEnabled(rex::diagnostics::Category::kNativeTrace) &&
             REXCVAR_GET(gta4_trace_startup_content) && present.submitted_frame &&
@@ -7657,8 +7717,20 @@ void Gta4NativeGraphicsSystem::RenderWorkerMain() {
             (command.type == CommandType::kDrawPrimitive ||
              command.type == CommandType::kDrawPrimitiveUp ||
              command.type == CommandType::kDrawIndexedPrimitive)) {
-          const uint32_t device = CommandDevice(command.type, command.bytes.data());
+          const uint32_t device =
+              ResolveEnvironmentalDevice(CommandDevice(command.type, command.bytes.data()));
           const auto environmental = environmental_data_by_device_.find(device);
+          if (REXCVAR_GET(gta4_trace_environment)) {
+            static uint64_t lookups = 0;
+            if ((++lookups % 300) == 1) {
+              uint32_t known = 0;
+              for (const auto& [key, value] : environmental_data_by_device_) { known = key; (void)value; }
+              REXLOG_WARN("gta4-env-trace: composite draw lookup count={} device={:08X} found={} "
+                          "known-devices={} a-known-device={:08X}",
+                          lookups, device, environmental != environmental_data_by_device_.end(),
+                          environmental_data_by_device_.size(), known);
+            }
+          }
           if (environmental != environmental_data_by_device_.end()) {
             command.environmental_data =
                 std::make_shared<const EnvironmentalDataV2>(environmental->second);
@@ -8649,6 +8721,13 @@ bool Gta4NativeGraphicsSystem::ReflectVertexInputs(const std::vector<uint32_t>& 
                             [](const NativeVertexInput& left, const NativeVertexInput& right) {
                               return left.location == right.location;
                             }) == inputs.end();
+}
+
+uint32_t Gta4NativeGraphicsSystem::ResolveEnvironmentalDevice(uint32_t device) const {
+  if (!latest_environmental_device_ || environmental_data_by_device_.count(device) ||
+      !REXCVAR_GET(gta4_environment_device_fallback))
+    return device;
+  return latest_environmental_device_;
 }
 
 ShaderOverrideSelection Gta4NativeGraphicsSystem::ResolvePipelineShaderOverrides(
@@ -23779,7 +23858,8 @@ bool Gta4NativeGraphicsSystem::BindCommonDrawState(
     shared_key.cloud_mask_height = fusion_cloud_extent_.height;
   }
   shared_key.tone_lut_address = fusion_tone_lut_.device_address;
-  shared_key.modern_effects_enabled = modern_shader_frame_.settings().enabled;
+  shared_key.modern_effects_enabled = modern_shader_frame_.settings().enabled &&
+      !(modern_shader_frame_.settings().debug_veto & ModernShaderSettings::kVetoToneLut);
   shared_key.viewport_bits = fixed.viewport_bits;
   shared_key.water_reflection = target.is_reflection && target.reflection.family == ReflectionFamily::kWater;
   shared_key.environmental_data_hash = command.environmental_data_hash;
@@ -28354,6 +28434,15 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
   NativeTextureImage* destination = nullptr;
   auto log_result = [&](const char* result, const char* reason) {
     TraceBulbResolve(command_buffer, command, content_source ? content_source : source, destination, result, reason);
+    if (std::string_view(result) == "fail" && modern_diagnostics_.enabled()) {
+      static uint64_t failures = 0;
+      if ((++failures % 120) == 1)
+        REXLOG_WARN("gta4-resolve-fail: count={} reason={} source={:08X}:{}x{} destination={:08X}:{}x{} "
+                    "mip={} flags={:08X}", failures, reason, resolve.source.handle,
+                    source ? source->width : 0, source ? source->height : 0, resolve.destination_texture,
+                    destination ? destination->width : 0, destination ? destination->height : 0,
+                    resolve.destination_level, resolve.flags);
+    }
     if (fire_frame_) {
       FireTraceLog("resolve-result", fmt::format(
           "frame={} cmd={} result={} operation={} source={:08X} source-image={} destination={:08X} generation={} destination-image={} mip={} resolved={} writer={} frame-written={}",
@@ -33596,6 +33685,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       }
     }
     const bool split_dof_draw = is_draw && modern_shader_frame_.settings().enabled && dof_pixel &&
+        !(modern_shader_frame_.settings().debug_veto & ModernShaderSettings::kVetoDofChain) &&
         SupportsSplitPostFx(dof_pixel->hash) &&
         ResolvePipelineShaderOverrides(command.pipeline_state->vertex_shader_resource, dof_pixel,
                                        target.samples).pixel_override;
@@ -33743,7 +33833,13 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
                     ? postfx_resource_pool_.scene_snapshot().view : depth_input->resource.view,
                 stipple_mask->resource.image == composite_input->resource.image
                     ? postfx_resource_pool_.scene_snapshot().view : stipple_mask->resource.view,
-                compatible_half ? half_scene->resource.view : VK_NULL_HANDLE, composite_input->format,
+                // The title's half-size postfx texture comes out black on Android (its
+                // resolve is rejected), so by default the bokeh pass reads the full
+                // scene snapshot: bilinear taps at half-size texel centres average 2x2.
+                REXCVAR_GET(gta4_dof_title_half_scene)
+                    ? (compatible_half ? half_scene->resource.view : VK_NULL_HANDLE)
+                    : postfx_resource_pool_.scene_snapshot().view,
+                composite_input->format,
                 {composite_input->width, composite_input->height}, parameters, postfx_resource_pool_,
                 timing, &dof_failure); });
             dof_trace.encoded = captured;

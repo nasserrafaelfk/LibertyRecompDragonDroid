@@ -7,6 +7,10 @@
 REXCVAR_DEFINE_BOOL(gta4_modern_shaders, false, "GTA IV/Graphics/Post-Processing",
                     "Use modern visual shader replacements; applies on the next complete frame")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(gta4_modern_debug_veto, 0, "GTA IV/Diagnostics",
+                     "Turn off single Modern shader pieces: bit (1 << family) for a family's "
+                     "replacement (2 DoF/composite, 7 fog, 8 sky), 65536 tone LUT, 131072 DoF chain")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_BOOL(gta4_trace_modern_shaders, false, "GTA IV/Diagnostics",
                     "Log Modern shader execution, DoF passes, inputs, skips and periodic counts");
 REXCVAR_DEFINE_BOOL(gta4_trace_modern_shader_gpu, false, "GTA IV/Diagnostics",
@@ -15,7 +19,8 @@ REXCVAR_DEFINE_BOOL(gta4_trace_modern_shader_gpu, false, "GTA IV/Diagnostics",
 namespace rex::graphics::gta4_native {
 ModernShaderSettings ReadModernShaderSettings() {
   return {rex::cvar::Query<bool>("gta4_modern_shaders"),
-          rex::cvar::Query<bool>("gta4_disable_tlad_film_grain")};
+          rex::cvar::Query<bool>("gta4_disable_tlad_film_grain"),
+          uint32_t(rex::cvar::Query<int32_t>("gta4_modern_debug_veto"))};
 }
 bool ModernShaderTraceEnabled() {
   return rex::cvar::Query<bool>("gta4_trace_modern_shaders") || ModernShaderGpuProbeEnabled() ||
